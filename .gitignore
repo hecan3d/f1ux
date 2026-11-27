@@ -1,0 +1,19 @@
+# build outputs
+build/
+build-wsl/
+out/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.a
+
+# editor / IDE lives in a separate folder, not part of the compiler
+ide/
+
+# local stuff
+.vs/
+.vscode/
+__pycache__/
+*.user

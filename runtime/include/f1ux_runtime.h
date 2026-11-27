@@ -1,0 +1,455 @@
+#ifndef F1UX_RUNTIME_H
+#define F1UX_RUNTIME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef F1UX_API
+    #define F1UX_API
+#endif
+
+#if defined(__cplusplus)
+    #define F1UX_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+    #define F1UX_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+    #define F1UX_STATIC_ASSERT(cond, msg)
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. Встроенные базовые типы F1ux (ABI-совместимы с C11 и x86-64 бэкендом)
+ * ============================================================================ */
+
+#define F1UX_SIMD_ALIGN      32
+#define F1UX_CACHELINE_ALIGN 64
+#define F1UX_TENSOR_MAX_DIMS 8
+
+typedef struct F1uxStr {
+    const char* data;
+    int64_t     len;
+} F1uxStr;
+
+typedef struct F1uxVec2 {
+    float x;
+    float y;
+} F1uxVec2;
+
+typedef struct F1uxVec3 {
+    float x;
+    float y;
+    float z;
+} F1uxVec3;
+
+typedef struct F1uxVec4 {
+    float x;
+    float y;
+    float z;
+    float w;
+} F1uxVec4;
+
+/* Матрица 4x4 в column-major формате */
+typedef struct F1uxMat4 {
+    float m[16];
+} F1uxMat4;
+
+typedef struct F1uxColor {
+    float r;
+    float g;
+    float b;
+    float a;
+} F1uxColor;
+
+typedef enum F1uxDType {
+    F1UX_DTYPE_F32 = 0,
+    F1UX_DTYPE_F64 = 1,
+    F1UX_DTYPE_I32 = 2,
+    F1UX_DTYPE_I64 = 3
+} F1uxDType;
+
+typedef struct F1uxTensor {
+    float*  data;                           /* Буфер выровнен по границе 32 байта (AVX2) */
+    int64_t ndim;                           /* Число осей (1..F1UX_TENSOR_MAX_DIMS) */
+    int64_t shape[F1UX_TENSOR_MAX_DIMS];    /* Размеры по осям */
+    int64_t strides[F1UX_TENSOR_MAX_DIMS];  /* Шаги в элементах */
+    int64_t numel;                          /* Общее число элементов */
+    int32_t dtype;                          /* F1uxDType */
+    int32_t owns_data;                      /* 1 — память принадлежит дескриптору, 0 — арена/view */
+} F1uxTensor;
+
+F1UX_STATIC_ASSERT(sizeof(F1uxStr) == 16,    "F1uxStr must be 16 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxVec2) == 8,    "F1uxVec2 must be 8 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxVec3) == 12,   "F1uxVec3 must be 12 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxVec4) == 16,   "F1uxVec4 must be 16 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxMat4) == 64,   "F1uxMat4 must be 64 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxColor) == 16,  "F1uxColor must be 16 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxTensor) == 160,"F1uxTensor must be 160 bytes");
+
+/* ============================================================================
+ * 2. rt_mem: Линейный арена-аллокатор и выровненное выделение памяти
+ * ============================================================================ */
+
+typedef struct F1uxArenaBlock {
+    uint8_t*               base;
+    size_t                 capacity;
+    size_t                 offset;
+    struct F1uxArenaBlock* next;
+} F1uxArenaBlock;
+
+typedef struct F1uxArena {
+    F1uxArenaBlock* head;
+    F1uxArenaBlock* current;
+    size_t          default_block_size;
+    size_t          total_capacity;
+    size_t          total_used;
+} F1uxArena;
+
+F1UX_API void*      f1ux_aligned_alloc(size_t size, size_t alignment);
+F1UX_API void       f1ux_aligned_free(void* ptr);
+
+F1UX_API F1uxArena* f1ux_arena_create(size_t capacity_bytes);
+F1UX_API void*      f1ux_arena_alloc_aligned(F1uxArena* arena, size_t size, size_t alignment);
+F1UX_API void*      f1ux_arena_alloc(F1uxArena* arena, size_t size);
+F1UX_API void*      f1ux_arena_alloc_zeroed(F1uxArena* arena, size_t size, size_t alignment);
+F1UX_API void       f1ux_arena_reset(F1uxArena* arena);
+F1UX_API void       f1ux_arena_destroy(F1uxArena* arena);
+F1UX_API size_t     f1ux_arena_used(const F1uxArena* arena);
+F1UX_API size_t     f1ux_arena_capacity(const F1uxArena* arena);
+
+/* ============================================================================
+ * 3. rt_ml: Тензоры ИИ и векторизованные AVX2 / FMA операции
+ * ============================================================================ */
+
+F1UX_API F1uxTensor* f1ux_tensor_create(int64_t ndim, const int64_t* shape);
+F1UX_API F1uxTensor* f1ux_tensor_create_arena(F1uxArena* arena, int64_t ndim, const int64_t* shape);
+F1UX_API F1uxTensor* f1ux_tensor_create_1d(int64_t d0);
+F1UX_API F1uxTensor* f1ux_tensor_create_2d(int64_t d0, int64_t d1);
+F1UX_API F1uxTensor* f1ux_tensor_create_3d(int64_t d0, int64_t d1, int64_t d2);
+F1UX_API F1uxTensor* f1ux_tensor_create_4d(int64_t d0, int64_t d1, int64_t d2, int64_t d3);
+F1UX_API F1uxTensor* f1ux_tensor_from_data(int64_t ndim, const int64_t* shape, const float* src_data);
+F1UX_API void        f1ux_tensor_destroy(F1uxTensor* tensor);
+
+F1UX_API F1uxTensor* f1ux_zeros(int64_t ndim, const int64_t* shape);
+F1UX_API F1uxTensor* f1ux_zeros_2d(int64_t rows, int64_t cols);
+F1UX_API F1uxTensor* f1ux_randn(int64_t ndim, const int64_t* shape);
+F1UX_API F1uxTensor* f1ux_randn_2d(int64_t rows, int64_t cols);
+
+F1UX_API void        f1ux_tensor_fill_zeros(F1uxTensor* tensor);
+F1UX_API void        f1ux_tensor_fill_randn(F1uxTensor* tensor);
+F1UX_API void        f1ux_ml_seed(uint64_t seed);
+
+F1UX_API void        f1ux_matmul(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out);
+F1UX_API F1uxTensor* f1ux_matmul_new(const F1uxTensor* a, const F1uxTensor* b);
+F1UX_API void        f1ux_tensor_add(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out);
+F1UX_API void        f1ux_relu(const F1uxTensor* in, F1uxTensor* out);
+F1UX_API void        f1ux_tensor_scale(const F1uxTensor* in, float scale, F1uxTensor* out);
+F1UX_API void        f1ux_softmax(const F1uxTensor* in, F1uxTensor* out);
+F1UX_API float       f1ux_tensor_dot(const F1uxTensor* a, const F1uxTensor* b);
+F1UX_API float       f1ux_tensor_sum(const F1uxTensor* tensor);
+
+F1UX_API float       f1ux_tensor_get(const F1uxTensor* tensor, int64_t index);
+F1UX_API void        f1ux_tensor_set(F1uxTensor* tensor, int64_t index, float value);
+F1UX_API float       f1ux_tensor_get_2d(const F1uxTensor* tensor, int64_t row, int64_t col);
+F1UX_API void        f1ux_tensor_set_2d(F1uxTensor* tensor, int64_t row, int64_t col, float value);
+F1UX_API void        f1ux_tensor_print(const F1uxTensor* tensor);
+
+/* ============================================================================
+ * 4. rt_gfx: Sokol-окно, батч-рендерер 2D/UI, 3D-камера/меши и ввод
+ * ============================================================================ */
+
+typedef enum F1uxKey {
+    F1UX_KEY_INVALID       = 0,
+    F1UX_KEY_SPACE         = 32,
+    F1UX_KEY_APOSTROPHE    = 39,
+    F1UX_KEY_COMMA         = 44,
+    F1UX_KEY_MINUS         = 45,
+    F1UX_KEY_PERIOD        = 46,
+    F1UX_KEY_SLASH         = 47,
+    F1UX_KEY_0             = 48,
+    F1UX_KEY_1             = 49,
+    F1UX_KEY_2             = 50,
+    F1UX_KEY_3             = 51,
+    F1UX_KEY_4             = 52,
+    F1UX_KEY_5             = 53,
+    F1UX_KEY_6             = 54,
+    F1UX_KEY_7             = 55,
+    F1UX_KEY_8             = 56,
+    F1UX_KEY_9             = 57,
+    F1UX_KEY_SEMICOLON     = 59,
+    F1UX_KEY_EQUAL         = 61,
+    F1UX_KEY_A             = 65,
+    F1UX_KEY_B             = 66,
+    F1UX_KEY_C             = 67,
+    F1UX_KEY_D             = 68,
+    F1UX_KEY_E             = 69,
+    F1UX_KEY_F             = 70,
+    F1UX_KEY_G             = 71,
+    F1UX_KEY_H             = 72,
+    F1UX_KEY_I             = 73,
+    F1UX_KEY_J             = 74,
+    F1UX_KEY_K             = 75,
+    F1UX_KEY_L             = 76,
+    F1UX_KEY_M             = 77,
+    F1UX_KEY_N             = 78,
+    F1UX_KEY_O             = 79,
+    F1UX_KEY_P             = 80,
+    F1UX_KEY_Q             = 81,
+    F1UX_KEY_R             = 82,
+    F1UX_KEY_S             = 83,
+    F1UX_KEY_T             = 84,
+    F1UX_KEY_U             = 85,
+    F1UX_KEY_V             = 86,
+    F1UX_KEY_W             = 87,
+    F1UX_KEY_X             = 88,
+    F1UX_KEY_Y             = 89,
+    F1UX_KEY_Z             = 90,
+    F1UX_KEY_LEFT_BRACKET  = 91,
+    F1UX_KEY_BACKSLASH     = 92,
+    F1UX_KEY_RIGHT_BRACKET = 93,
+    F1UX_KEY_GRAVE_ACCENT  = 96,
+    F1UX_KEY_ESCAPE        = 256,
+    F1UX_KEY_ENTER         = 257,
+    F1UX_KEY_TAB           = 258,
+    F1UX_KEY_BACKSPACE     = 259,
+    F1UX_KEY_INSERT        = 260,
+    F1UX_KEY_DELETE        = 261,
+    F1UX_KEY_RIGHT         = 262,
+    F1UX_KEY_LEFT          = 263,
+    F1UX_KEY_DOWN          = 264,
+    F1UX_KEY_UP            = 265,
+    F1UX_KEY_PAGE_UP       = 266,
+    F1UX_KEY_PAGE_DOWN     = 267,
+    F1UX_KEY_HOME          = 268,
+    F1UX_KEY_END           = 269,
+    F1UX_KEY_F1            = 290,
+    F1UX_KEY_F2            = 291,
+    F1UX_KEY_F3            = 292,
+    F1UX_KEY_F4            = 293,
+    F1UX_KEY_F5            = 294,
+    F1UX_KEY_F6            = 295,
+    F1UX_KEY_F7            = 296,
+    F1UX_KEY_F8            = 297,
+    F1UX_KEY_F9            = 298,
+    F1UX_KEY_F10           = 299,
+    F1UX_KEY_F11           = 300,
+    F1UX_KEY_F12           = 301,
+    F1UX_KEY_LEFT_SHIFT    = 340,
+    F1UX_KEY_LEFT_CONTROL  = 341,
+    F1UX_KEY_LEFT_ALT      = 342,
+    F1UX_KEY_LEFT_SUPER    = 343,
+    F1UX_KEY_RIGHT_SHIFT   = 344,
+    F1UX_KEY_RIGHT_CONTROL = 345,
+    F1UX_KEY_RIGHT_ALT     = 346,
+    F1UX_KEY_RIGHT_SUPER   = 347
+} F1uxKey;
+
+typedef enum F1uxMouseButton {
+    F1UX_MOUSE_LEFT   = 0,
+    F1UX_MOUSE_RIGHT  = 1,
+    F1UX_MOUSE_MIDDLE = 2
+} F1uxMouseButton;
+
+typedef struct F1uxStyle {
+    F1uxColor bg_color;
+    F1uxColor panel_color;
+    F1uxColor border_color;
+    F1uxColor button_color;
+    F1uxColor button_hover_color;
+    F1uxColor button_active_color;
+    F1uxColor slider_track_color;
+    F1uxColor slider_fill_color;
+    F1uxColor slider_knob_color;
+    F1uxColor text_color;
+    F1uxColor text_muted_color;
+    float     border_radius;
+    float     border_thickness;
+    float     padding;
+    float     item_spacing;
+    float     font_size;
+} F1uxStyle;
+
+typedef struct F1uxCamera3D {
+    F1uxVec3 position;
+    F1uxVec3 target;
+    F1uxVec3 up;
+    float    fovy;
+    float    near_plane;
+    float    far_plane;
+} F1uxCamera3D;
+
+typedef F1uxCamera3D Camera3D;
+
+typedef struct F1uxMeshVertex {
+    F1uxVec3 position;
+    F1uxVec3 normal;
+    F1uxVec2 uv;
+} F1uxMeshVertex;
+
+typedef struct F1uxMesh {
+    F1uxMeshVertex* vertices;
+    uint32_t*       indices;
+    int32_t         vertex_count;
+    int32_t         index_count;
+    uint32_t        gpu_vb;
+    uint32_t        gpu_ib;
+} F1uxMesh;
+
+typedef void (*F1uxGfxCallback)(void* user_data);
+
+typedef struct F1uxGfxConfig {
+    int32_t         width;
+    int32_t         height;
+    const char*     title;
+    int32_t         sample_count;
+    bool            high_dpi;
+    bool            vsync;
+    F1uxGfxCallback init_cb;
+    F1uxGfxCallback frame_cb;
+    F1uxGfxCallback cleanup_cb;
+    void*           user_data;
+} F1uxGfxConfig;
+
+/* Управление окном и циклом кадра */
+F1UX_API void      f1ux_gfx_run(const F1uxGfxConfig* config);
+F1UX_API void      f1ux_gfx_run_loop(int32_t width, int32_t height, const char* title,
+                                     F1uxGfxCallback frame_cb, void* user_data);
+F1UX_API void      f1ux_gfx_quit(void);
+F1UX_API void*     f1ux_window_open(const char* title, int32_t width, int32_t height);
+F1UX_API bool      f1ux_window_is_open(void* win);
+F1UX_API void      f1ux_window_present(void* win);
+F1UX_API void      f1ux_window_close(void* win);
+F1UX_API void      f1ux_begin_frame(F1uxColor clear_color);
+F1UX_API void      f1ux_end_frame(void);
+F1UX_API int32_t   f1ux_screen_width(void);
+F1UX_API int32_t   f1ux_screen_height(void);
+F1UX_API float     f1ux_dpi_scale(void);
+F1UX_API int32_t   f1ux_gfx_draw_calls(void);
+
+/* Вспомогательные функции цвета и 4x4 матриц */
+F1UX_API F1uxColor f1ux_color(float r, float g, float b, float a);
+F1UX_API F1uxColor f1ux_color_rgb8(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+F1UX_API F1uxColor f1ux_color_hex(uint32_t rgba_hex);
+F1UX_API F1uxMat4  f1ux_mat4_identity(void);
+F1UX_API F1uxMat4  f1ux_mat4_mul(const F1uxMat4* a, const F1uxMat4* b);
+F1UX_API F1uxMat4  f1ux_mat4_perspective(float fovy_deg, float aspect, float near_z, float far_z);
+F1UX_API F1uxMat4  f1ux_mat4_look_at(F1uxVec3 eye, F1uxVec3 target, F1uxVec3 up);
+
+/* 2D батч-рендерер (единый SDF + font-атлас батч) */
+F1UX_API void      f1ux_draw_rect(float x, float y, float w, float h, F1uxColor color);
+F1UX_API void      f1ux_draw_rect_rounded(float x, float y, float w, float h, float radius, F1uxColor color);
+F1UX_API void      f1ux_draw_rect_outline(float x, float y, float w, float h,
+                                          float thickness, float radius, F1uxColor color);
+F1UX_API void      f1ux_draw_circle(float cx, float cy, float radius, F1uxColor color);
+F1UX_API void      f1ux_draw_line(float x1, float y1, float x2, float y2, float thickness, F1uxColor color);
+F1UX_API void      f1ux_draw_text(const char* text, float x, float y, float font_size, F1uxColor color);
+F1UX_API float     f1ux_measure_text(const char* text, float font_size);
+/* Рисование/измерение среза строки: не требует '\0', удобно для редакторов */
+F1UX_API void      f1ux_draw_text_n(const char* text, int64_t len, float x, float y,
+                                    float font_size, F1uxColor color);
+F1UX_API float     f1ux_measure_text_n(const char* text, int64_t len, float font_size);
+/* Срез большого буфера: text[start .. start+len) */
+F1UX_API void      f1ux_draw_text_range(const char* text, int64_t start, int64_t len,
+                                        float x, float y, float font_size, F1uxColor color);
+/* Число как текст (без snprintf на стороне F1ux) */
+F1UX_API void      f1ux_draw_number(int64_t value, float x, float y, float font_size, F1uxColor color);
+
+/* Immediate Mode UI поверх общего 2D-батчера */
+F1UX_API F1uxStyle f1ux_style_default(void);
+F1UX_API void      f1ux_ui_set_style(const F1uxStyle* style);
+F1UX_API F1uxStyle f1ux_ui_get_style(void);
+F1UX_API void      f1ux_ui_begin_panel(const char* title, float x, float y, float w, float h);
+F1UX_API void      f1ux_ui_end_panel(void);
+F1UX_API bool      f1ux_ui_button(const char* label);
+F1UX_API bool      f1ux_ui_slider(const char* label, float* value, float min_val, float max_val);
+F1UX_API void      f1ux_ui_text(const char* text);
+
+/* 3D-графика и загрузка .obj мешей */
+F1UX_API void      f1ux_begin_3d(const Camera3D* camera);
+F1UX_API void      f1ux_end_3d(void);
+F1UX_API void      f1ux_draw_cube(F1uxVec3 position, F1uxVec3 size, F1uxColor color);
+F1UX_API void      f1ux_draw_cube_wires(F1uxVec3 position, F1uxVec3 size, F1uxColor color);
+F1UX_API void      f1ux_draw_grid(int32_t slices, float spacing, F1uxColor color);
+F1UX_API F1uxMesh* f1ux_load_obj(const char* path);
+F1UX_API void      f1ux_unload_mesh(F1uxMesh* mesh);
+F1UX_API void      f1ux_draw_mesh(const F1uxMesh* mesh, F1uxVec3 position,
+                                  F1uxVec3 rotation_deg, F1uxVec3 scale, F1uxColor tint);
+
+/* Время кадра и игровой ввод */
+F1UX_API float     f1ux_delta_time(void);
+F1UX_API double    f1ux_elapsed_time(void);
+F1UX_API int32_t   f1ux_fps(void);
+F1UX_API bool      f1ux_key_down(int32_t key);
+F1UX_API bool      f1ux_key_pressed(int32_t key);
+F1UX_API bool      f1ux_key_released(int32_t key);
+/* Символы, набранные за последний кадр (UTF-8, без '\0'), пустая строка если ничего */
+F1UX_API F1uxStr   f1ux_input_text(void);
+
+/* TrueType-шрифт: path к .ttf, базовый размер растеризации (px). NULL при ошибке. */
+F1UX_API void*     f1ux_font_load(const char* path, int32_t pixel_size);
+F1UX_API void      f1ux_font_set(void* font);
+F1UX_API bool      f1ux_font_ready(void* font);
+/* Ширина пробела (для моноширинного = ширина любого глифа) в пикселях */
+F1UX_API float     f1ux_font_space_width(float font_size);
+
+/* Буфер обмена (UTF-8) */
+F1UX_API void      f1ux_clipboard_set(const char* text, int64_t len);
+F1UX_API F1uxStr   f1ux_clipboard_get(void);
+F1UX_API bool      f1ux_mouse_button_down(int32_t button);
+F1UX_API bool      f1ux_mouse_button_pressed(int32_t button);
+F1UX_API F1uxVec2  f1ux_mouse_pos(void);
+F1UX_API F1uxVec2  f1ux_mouse_delta(void);
+F1UX_API float     f1ux_mouse_wheel(void);
+F1UX_API void      f1ux_set_cursor_locked(bool locked);
+F1UX_API bool      f1ux_is_cursor_locked(void);
+
+/* ============================================================================
+ * 5. rt_io: Вывод в консоль, операции со строками и файловый ввод-вывод
+ * ============================================================================ */
+
+typedef enum F1uxFileMode {
+    F1UX_FILE_READ      = 0,
+    F1UX_FILE_WRITE     = 1,
+    F1UX_FILE_APPEND    = 2,
+    F1UX_FILE_READ_BIN  = 3,
+    F1UX_FILE_WRITE_BIN = 4
+} F1uxFileMode;
+
+typedef struct F1uxFile F1uxFile;
+
+F1UX_API void      f1ux_print_str(F1uxStr s);
+F1UX_API void      f1ux_println_str(F1uxStr s);
+F1UX_API void      f1ux_print_cstr(const char* s);
+F1UX_API void      f1ux_print_i64(int64_t value);
+F1UX_API void      f1ux_print_f64(double value);
+F1UX_API void      f1ux_print_bool(bool value);
+F1UX_API void      f1ux_print_newline(void);
+
+F1UX_API F1uxStr   f1ux_str_from_cstr(const char* cstr);
+F1UX_API F1uxStr   f1ux_str_concat(F1uxArena* arena, F1uxStr a, F1uxStr b);
+F1UX_API bool      f1ux_str_eq(F1uxStr a, F1uxStr b);
+
+F1UX_API F1uxFile* f1ux_file_open(const char* path, F1uxFileMode mode);
+F1UX_API void      f1ux_file_close(F1uxFile* file);
+F1UX_API int64_t   f1ux_file_read(F1uxFile* file, void* buffer, int64_t size_bytes);
+F1UX_API int64_t   f1ux_file_write(F1uxFile* file, const void* buffer, int64_t size_bytes);
+F1UX_API int64_t   f1ux_file_size(F1uxFile* file);
+F1UX_API bool      f1ux_file_seek(F1uxFile* file, int64_t offset, int32_t origin);
+F1UX_API bool      f1ux_file_exists(const char* path);
+F1UX_API F1uxStr   f1ux_read_entire_file(const char* path, F1uxArena* arena);
+F1UX_API bool      f1ux_write_entire_file(const char* path, const void* data, int64_t size_bytes);
+F1UX_API void      f1ux_free_file_str(F1uxStr s);
+
+/* Запуск внешней команды (shell). Возвращает код возврата. */
+F1UX_API int32_t   f1ux_run_command(const char* command);
+/* То же, но без всплывающего консольного окна (Windows: CREATE_NO_WINDOW) */
+F1UX_API int32_t   f1ux_run_command_quiet(const char* command);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* F1UX_RUNTIME_H */

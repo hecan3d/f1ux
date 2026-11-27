@@ -1,0 +1,4666 @@
+#include "backend/codegen.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <unordered_set>
+
+namespace fs = std::filesystem;
+
+namespace f1ux {
+
+F1uxType F1uxType::make(TypeKind k) {
+    F1uxType t;
+    t.kind = k;
+    return t;
+}
+
+F1uxType F1uxType::make_ptr(const F1uxType& inner) {
+    F1uxType t;
+    t.kind    = TypeKind::Ptr;
+    t.pointee = std::make_shared<F1uxType>(inner);
+    return t;
+}
+
+F1uxType F1uxType::make_tensor(std::vector<int64_t> dims) {
+    F1uxType t;
+    t.kind        = TypeKind::Tensor;
+    t.tensor_dims = std::move(dims);
+    return t;
+}
+
+F1uxType F1uxType::make_array(const F1uxType& elem, int64_t len) {
+    F1uxType t;
+    t.kind      = TypeKind::Array;
+    t.elem_type = std::make_shared<F1uxType>(elem);
+    t.array_len = len;
+    return t;
+}
+
+F1uxType F1uxType::make_slice(const F1uxType& elem) {
+    F1uxType t;
+    t.kind      = TypeKind::Slice;
+    t.elem_type = std::make_shared<F1uxType>(elem);
+    return t;
+}
+
+bool F1uxType::is_float() const {
+    return kind == TypeKind::F32 || kind == TypeKind::F64;
+}
+
+bool F1uxType::is_integer() const {
+    return is_signed_int() || is_unsigned_int() || kind == TypeKind::Bool;
+}
+
+bool F1uxType::is_signed_int() const {
+    return kind == TypeKind::I8 || kind == TypeKind::I16 ||
+           kind == TypeKind::I32 || kind == TypeKind::I64;
+}
+
+bool F1uxType::is_unsigned_int() const {
+    return kind == TypeKind::U8 || kind == TypeKind::U16 ||
+           kind == TypeKind::U32 || kind == TypeKind::U64;
+}
+
+bool F1uxType::is_aggregate() const {
+    return kind == TypeKind::Str || kind == TypeKind::Vec2 ||
+           kind == TypeKind::Vec3 || kind == TypeKind::Vec4 ||
+           kind == TypeKind::Mat4 || kind == TypeKind::Struct ||
+           kind == TypeKind::Array || kind == TypeKind::Slice;
+}
+
+int64_t F1uxType::size_bytes() const {
+    switch (kind) {
+        case TypeKind::Void:   return 0;
+        case TypeKind::Bool:
+        case TypeKind::I8:
+        case TypeKind::U8:     return 1;
+        case TypeKind::I16:
+        case TypeKind::U16:    return 2;
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::F32:    return 4;
+        case TypeKind::I64:
+        case TypeKind::U64:
+        case TypeKind::F64:
+        case TypeKind::Ptr:
+        case TypeKind::Tensor: return 8;
+        case TypeKind::Vec2:   return 8;
+        case TypeKind::Vec3:   return 12;
+        case TypeKind::Str:
+        case TypeKind::Slice:
+        case TypeKind::Vec4:   return 16;
+        case TypeKind::Mat4:   return 64;
+        case TypeKind::Struct: return (struct_size > 0) ? struct_size : 8;
+        case TypeKind::Array:  return elem_type ? (elem_type->size_bytes() * array_len) : 0;
+    }
+    return 8;
+}
+
+int64_t F1uxType::align_bytes() const {
+    switch (kind) {
+        case TypeKind::Void:
+        case TypeKind::Bool:
+        case TypeKind::I8:
+        case TypeKind::U8:     return 1;
+        case TypeKind::I16:
+        case TypeKind::U16:    return 2;
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::F32:
+        case TypeKind::Vec2:
+        case TypeKind::Vec3:
+        case TypeKind::Vec4:
+        case TypeKind::Mat4:   return 4;
+        case TypeKind::I64:
+        case TypeKind::U64:
+        case TypeKind::F64:
+        case TypeKind::Ptr:
+        case TypeKind::Str:
+        case TypeKind::Slice:
+        case TypeKind::Tensor: return 8;
+        case TypeKind::Struct: return (struct_align > 0) ? struct_align : 8;
+        case TypeKind::Array:  return elem_type ? elem_type->align_bytes() : 8;
+    }
+    return 8;
+}
+
+std::string F1uxType::to_string() const {
+    switch (kind) {
+        case TypeKind::Void:   return "void";
+        case TypeKind::I8:     return "i8";
+        case TypeKind::I16:    return "i16";
+        case TypeKind::I32:    return "i32";
+        case TypeKind::I64:    return "i64";
+        case TypeKind::U8:     return "u8";
+        case TypeKind::U16:    return "u16";
+        case TypeKind::U32:    return "u32";
+        case TypeKind::U64:    return "u64";
+        case TypeKind::F32:    return "f32";
+        case TypeKind::F64:    return "f64";
+        case TypeKind::Bool:   return "bool";
+        case TypeKind::Str:    return "str";
+        case TypeKind::Vec2:   return "vec2";
+        case TypeKind::Vec3:   return "vec3";
+        case TypeKind::Vec4:   return "vec4";
+        case TypeKind::Mat4:   return "mat4";
+        case TypeKind::Ptr:    return "ptr[" + (pointee ? pointee->to_string() : "void") + "]";
+        case TypeKind::Tensor: {
+            std::string s = "tensor[f32";
+            for (int64_t d : tensor_dims) {
+                s += ", " + std::to_string(d);
+            }
+            return s + "]";
+        }
+        case TypeKind::Struct: return struct_name.empty() ? "struct" : struct_name;
+        case TypeKind::Array:
+            return "arr[" + (elem_type ? elem_type->to_string() : "i64") + ", " +
+                   std::to_string(array_len) + "]";
+        case TypeKind::Slice:
+            return "slice[" + (elem_type ? elem_type->to_string() : "i64") + "]";
+    }
+    return "unknown";
+}
+
+namespace {
+
+enum class TokKind {
+    Eof,
+    Newline,
+    Indent,
+    Dedent,
+    Ident,
+    IntLit,
+    FloatLit,
+    StrLit,
+    LParen, RParen,
+    LBracket, RBracket,
+    Comma, Colon, Dot, DotDot, DotDotEq, Arrow, Ellipsis,
+    Assign, PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
+    Plus, Minus, Star, StarStar, Slash, Percent, At,
+    Eq, Neq, Lt, Le, Gt, Ge, Shl, Shr,
+    Amp, Pipe, Caret, Tilde, Bang,
+    KwFn, KwDef, KwInline, KwStruct, KwExtern, KwImport, KwLet, KwConst,
+    KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn, KwRange, KwStep,
+    KwBreak, KwContinue, KwPass, KwReturn,
+    KwAnd, KwOr, KwNot, KwTrue, KwFalse, KwAs
+};
+
+struct Token {
+    TokKind     kind = TokKind::Eof;
+    std::string text;
+    int64_t     int_val    = 0;
+    double      float_val  = 0.0;
+    bool        has_suffix = false;
+    F1uxType    suffix_type;
+    int         line       = 1;
+};
+
+TokKind lookup_keyword(const std::string& id) {
+    if (id == "fn")       return TokKind::KwFn;
+    if (id == "def")      return TokKind::KwDef;
+    if (id == "inline")   return TokKind::KwInline;
+    if (id == "struct")   return TokKind::KwStruct;
+    if (id == "extern")   return TokKind::KwExtern;
+    if (id == "import")   return TokKind::KwImport;
+    if (id == "let")      return TokKind::KwLet;
+    if (id == "const")    return TokKind::KwConst;
+    if (id == "if")       return TokKind::KwIf;
+    if (id == "elif")     return TokKind::KwElif;
+    if (id == "else")     return TokKind::KwElse;
+    if (id == "while")    return TokKind::KwWhile;
+    if (id == "for")      return TokKind::KwFor;
+    if (id == "in")       return TokKind::KwIn;
+    if (id == "range")    return TokKind::KwRange;
+    if (id == "step")     return TokKind::KwStep;
+    if (id == "break")    return TokKind::KwBreak;
+    if (id == "continue") return TokKind::KwContinue;
+    if (id == "pass")     return TokKind::KwPass;
+    if (id == "return")   return TokKind::KwReturn;
+    if (id == "and")      return TokKind::KwAnd;
+    if (id == "or")       return TokKind::KwOr;
+    if (id == "not")      return TokKind::KwNot;
+    if (id == "true" || id == "True")   return TokKind::KwTrue;
+    if (id == "false" || id == "False") return TokKind::KwFalse;
+    if (id == "as")       return TokKind::KwAs;
+    return TokKind::Ident;
+}
+
+bool parse_numeric_suffix(const std::string& sfx, F1uxType& out) {
+    if (sfx == "u8")  { out = F1uxType::make(TypeKind::U8);  return true; }
+    if (sfx == "u16") { out = F1uxType::make(TypeKind::U16); return true; }
+    if (sfx == "u32") { out = F1uxType::make(TypeKind::U32); return true; }
+    if (sfx == "u64") { out = F1uxType::make(TypeKind::U64); return true; }
+    if (sfx == "i8")  { out = F1uxType::make(TypeKind::I8);  return true; }
+    if (sfx == "i16") { out = F1uxType::make(TypeKind::I16); return true; }
+    if (sfx == "i32") { out = F1uxType::make(TypeKind::I32); return true; }
+    if (sfx == "i64") { out = F1uxType::make(TypeKind::I64); return true; }
+    if (sfx == "f32") { out = F1uxType::make(TypeKind::F32); return true; }
+    if (sfx == "f64") { out = F1uxType::make(TypeKind::F64); return true; }
+    return false;
+}
+
+bool lex_source(const std::string& src, std::vector<Token>& out_tokens, std::string& out_error) {
+    out_tokens.clear();
+    std::vector<int> indent_stack = {0};
+    int paren_depth = 0;
+
+    size_t i   = 0;
+    int    ln  = 1;
+    bool   at_line_start = true;
+
+    while (i < src.size()) {
+        if (at_line_start && paren_depth == 0) {
+            int spaces = 0;
+            size_t j = i;
+            while (j < src.size() && (src[j] == ' ' || src[j] == '\t')) {
+                spaces += (src[j] == '\t') ? 4 : 1;
+                ++j;
+            }
+            if (j < src.size() && (src[j] == '\r' || src[j] == '\n')) {
+                if (src[j] == '\r') ++j;
+                if (j < src.size() && src[j] == '\n') ++j;
+                i = j;
+                ++ln;
+                continue;
+            }
+            if (j < src.size() && (src[j] == '#' || (src[j] == '/' && j + 1 < src.size() && src[j + 1] == '/'))) {
+                while (j < src.size() && src[j] != '\n') ++j;
+                if (j < src.size() && src[j] == '\n') ++j;
+                i = j;
+                ++ln;
+                continue;
+            }
+            if (j >= src.size()) {
+                i = j;
+                break;
+            }
+
+            i = j;
+            at_line_start = false;
+
+            const int cur_indent = indent_stack.back();
+            if (spaces > cur_indent) {
+                indent_stack.push_back(spaces);
+                out_tokens.push_back({TokKind::Indent, "", 0, 0.0, false, {}, ln});
+            } else if (spaces < cur_indent) {
+                while (!indent_stack.empty() && indent_stack.back() > spaces) {
+                    indent_stack.pop_back();
+                    out_tokens.push_back({TokKind::Dedent, "", 0, 0.0, false, {}, ln});
+                }
+                if (indent_stack.empty() || indent_stack.back() != spaces) {
+                    out_error = "Indentation error at line " + std::to_string(ln);
+                    return false;
+                }
+            }
+        }
+
+        const char c = src[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            ++i;
+            continue;
+        }
+        if (c == '\n') {
+            ++i;
+            if (paren_depth == 0) {
+                if (out_tokens.empty() || out_tokens.back().kind != TokKind::Newline) {
+                    out_tokens.push_back({TokKind::Newline, "\n", 0, 0.0, false, {}, ln});
+                }
+                at_line_start = true;
+            }
+            ++ln;
+            continue;
+        }
+        if (c == '#' || (c == '/' && i + 1 < src.size() && src[i + 1] == '/')) {
+            while (i < src.size() && src[i] != '\n') ++i;
+            continue;
+        }
+
+        if (c == '"') {
+            ++i;
+            std::string val;
+            while (i < src.size() && src[i] != '"') {
+                if (src[i] == '\\' && i + 1 < src.size()) {
+                    const char esc = src[i + 1];
+                    if (esc == 'n')  { val.push_back('\n'); i += 2; continue; }
+                    if (esc == 'r')  { val.push_back('\r'); i += 2; continue; }
+                    if (esc == 't')  { val.push_back('\t'); i += 2; continue; }
+                    if (esc == '0')  { val.push_back('\0'); i += 2; continue; }
+                    if (esc == '\\') { val.push_back('\\'); i += 2; continue; }
+                    if (esc == '"')  { val.push_back('"');  i += 2; continue; }
+                }
+                if (src[i] == '\n') ++ln;
+                val.push_back(src[i++]);
+            }
+            if (i >= src.size() || src[i] != '"') {
+                out_error = "Unterminated string literal at line " + std::to_string(ln);
+                return false;
+            }
+            ++i;
+            out_tokens.push_back({TokKind::StrLit, val, 0, 0.0, false, {}, ln});
+            continue;
+        }
+
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            std::string clean_num;
+            bool is_float = false;
+            if (c == '0' && i + 1 < src.size() && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
+                clean_num += "0x";
+                i += 2;
+                while (i < src.size() && (std::isxdigit(static_cast<unsigned char>(src[i])) ||
+                       (src[i] == '_' && i + 1 < src.size() && std::isxdigit(static_cast<unsigned char>(src[i + 1]))))) {
+                    if (src[i] != '_') clean_num.push_back(src[i]);
+                    ++i;
+                }
+            } else {
+                while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) ||
+                       (src[i] == '_' && i + 1 < src.size() && std::isdigit(static_cast<unsigned char>(src[i + 1]))))) {
+                    if (src[i] != '_') clean_num.push_back(src[i]);
+                    ++i;
+                }
+                if (i < src.size() && src[i] == '.' && i + 1 < src.size() &&
+                    std::isdigit(static_cast<unsigned char>(src[i + 1]))) {
+                    is_float = true;
+                    clean_num.push_back('.');
+                    ++i;
+                    while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) ||
+                           (src[i] == '_' && i + 1 < src.size() && std::isdigit(static_cast<unsigned char>(src[i + 1]))))) {
+                        if (src[i] != '_') clean_num.push_back(src[i]);
+                        ++i;
+                    }
+                }
+                if (i < src.size() && (src[i] == 'e' || src[i] == 'E')) {
+                    is_float = true;
+                    clean_num.push_back(src[i++]);
+                    if (i < src.size() && (src[i] == '+' || src[i] == '-')) clean_num.push_back(src[i++]);
+                    while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) ||
+                           (src[i] == '_' && i + 1 < src.size() && std::isdigit(static_cast<unsigned char>(src[i + 1]))))) {
+                        if (src[i] != '_') clean_num.push_back(src[i]);
+                        ++i;
+                    }
+                }
+            }
+
+            bool has_sfx = false;
+            F1uxType sfx_type;
+            if (i + 1 < src.size() && src[i] == '_' && std::isalpha(static_cast<unsigned char>(src[i + 1]))) {
+                const size_t sfx_start = i + 1;
+                size_t j = sfx_start;
+                while (j < src.size() && std::isalnum(static_cast<unsigned char>(src[j]))) ++j;
+                const std::string sfx = src.substr(sfx_start, j - sfx_start);
+                if (parse_numeric_suffix(sfx, sfx_type)) {
+                    has_sfx = true;
+                    i = j;
+                    if (sfx_type.is_float()) is_float = true;
+                }
+            }
+
+            if (is_float) {
+                Token tok{TokKind::FloatLit, clean_num, 0, std::stod(clean_num), has_sfx, sfx_type, ln};
+                out_tokens.push_back(std::move(tok));
+            } else {
+                const uint64_t uval = std::stoull(clean_num, nullptr, 0);
+                Token tok{TokKind::IntLit, clean_num, static_cast<int64_t>(uval), 0.0, has_sfx, sfx_type, ln};
+                out_tokens.push_back(std::move(tok));
+            }
+            continue;
+        }
+
+        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+            const size_t start = i;
+            while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_')) {
+                ++i;
+            }
+            const std::string id = src.substr(start, i - start);
+            out_tokens.push_back({lookup_keyword(id), id, 0, 0.0, false, {}, ln});
+            continue;
+        }
+
+        const char n  = (i + 1 < src.size()) ? src[i + 1] : '\0';
+        const char n2 = (i + 2 < src.size()) ? src[i + 2] : '\0';
+        if (c == '.' && n == '.' && n2 == '.') {
+            out_tokens.push_back({TokKind::Ellipsis, "...", 0, 0.0, false, {}, ln}); i += 3; continue;
+        }
+        if (c == '.' && n == '.' && n2 == '=') {
+            out_tokens.push_back({TokKind::DotDotEq, "..=", 0, 0.0, false, {}, ln}); i += 3; continue;
+        }
+        if (c == '.' && n == '.') {
+            out_tokens.push_back({TokKind::DotDot, "..", 0, 0.0, false, {}, ln}); i += 2; continue;
+        }
+        if (c == '*' && n == '*') { out_tokens.push_back({TokKind::StarStar, "**", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '<' && n == '<') { out_tokens.push_back({TokKind::Shl,      "<<", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '>' && n == '>') { out_tokens.push_back({TokKind::Shr,      ">>", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '+' && n == '=') { out_tokens.push_back({TokKind::PlusEq,   "+=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '-' && n == '=') { out_tokens.push_back({TokKind::MinusEq,  "-=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '*' && n == '=') { out_tokens.push_back({TokKind::StarEq,   "*=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '/' && n == '=') { out_tokens.push_back({TokKind::SlashEq,  "/=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '%' && n == '=') { out_tokens.push_back({TokKind::PercentEq,"%=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '-' && n == '>') { out_tokens.push_back({TokKind::Arrow,    "->", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '=' && n == '=') { out_tokens.push_back({TokKind::Eq,       "==", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '!' && n == '=') { out_tokens.push_back({TokKind::Neq,      "!=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '<' && n == '=') { out_tokens.push_back({TokKind::Le,       "<=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '>' && n == '=') { out_tokens.push_back({TokKind::Ge,       ">=", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '&' && n == '&') { out_tokens.push_back({TokKind::KwAnd,    "&&", 0, 0.0, false, {}, ln}); i += 2; continue; }
+        if (c == '|' && n == '|') { out_tokens.push_back({TokKind::KwOr,     "||", 0, 0.0, false, {}, ln}); i += 2; continue; }
+
+        switch (c) {
+            case '(': ++paren_depth; out_tokens.push_back({TokKind::LParen, "(", 0, 0.0, false, {}, ln}); break;
+            case ')': paren_depth = std::max(0, paren_depth - 1); out_tokens.push_back({TokKind::RParen, ")", 0, 0.0, false, {}, ln}); break;
+            case '[': ++paren_depth; out_tokens.push_back({TokKind::LBracket, "[", 0, 0.0, false, {}, ln}); break;
+            case ']': paren_depth = std::max(0, paren_depth - 1); out_tokens.push_back({TokKind::RBracket, "]", 0, 0.0, false, {}, ln}); break;
+            case ',': out_tokens.push_back({TokKind::Comma,   ",", 0, 0.0, false, {}, ln}); break;
+            case ':': out_tokens.push_back({TokKind::Colon,   ":", 0, 0.0, false, {}, ln}); break;
+            case '.': out_tokens.push_back({TokKind::Dot,     ".", 0, 0.0, false, {}, ln}); break;
+            case '=': out_tokens.push_back({TokKind::Assign,  "=", 0, 0.0, false, {}, ln}); break;
+            case '+': out_tokens.push_back({TokKind::Plus,    "+", 0, 0.0, false, {}, ln}); break;
+            case '-': out_tokens.push_back({TokKind::Minus,   "-", 0, 0.0, false, {}, ln}); break;
+            case '*': out_tokens.push_back({TokKind::Star,    "*", 0, 0.0, false, {}, ln}); break;
+            case '/': out_tokens.push_back({TokKind::Slash,   "/", 0, 0.0, false, {}, ln}); break;
+            case '%': out_tokens.push_back({TokKind::Percent, "%", 0, 0.0, false, {}, ln}); break;
+            case '@': out_tokens.push_back({TokKind::At,      "@", 0, 0.0, false, {}, ln}); break;
+            case '<': out_tokens.push_back({TokKind::Lt,      "<", 0, 0.0, false, {}, ln}); break;
+            case '>': out_tokens.push_back({TokKind::Gt,      ">", 0, 0.0, false, {}, ln}); break;
+            case '&': out_tokens.push_back({TokKind::Amp,     "&", 0, 0.0, false, {}, ln}); break;
+            case '|': out_tokens.push_back({TokKind::Pipe,    "|", 0, 0.0, false, {}, ln}); break;
+            case '^': out_tokens.push_back({TokKind::Caret,   "^", 0, 0.0, false, {}, ln}); break;
+            case '~': out_tokens.push_back({TokKind::Tilde,   "~", 0, 0.0, false, {}, ln}); break;
+            case '!': out_tokens.push_back({TokKind::Bang,    "!", 0, 0.0, false, {}, ln}); break;
+            default:
+                out_error = "Unexpected character '" + std::string(1, c) + "' at line " + std::to_string(ln);
+                return false;
+        }
+        ++i;
+    }
+
+    if (!out_tokens.empty() && out_tokens.back().kind != TokKind::Newline &&
+        out_tokens.back().kind != TokKind::Dedent) {
+        out_tokens.push_back({TokKind::Newline, "\n", 0, 0.0, false, {}, ln});
+    }
+    while (indent_stack.size() > 1) {
+        indent_stack.pop_back();
+        out_tokens.push_back({TokKind::Dedent, "", 0, 0.0, false, {}, ln});
+    }
+    out_tokens.push_back({TokKind::Eof, "", 0, 0.0, false, {}, ln});
+    return true;
+}
+
+class Parser {
+public:
+    Parser(std::vector<Token> tokens,
+           std::string filename,
+           std::vector<std::string> include_dirs,
+           std::unordered_set<std::string>& visited_files)
+        : tokens_(std::move(tokens))
+        , filename_(std::move(filename))
+        , include_dirs_(std::move(include_dirs))
+        , visited_files_(visited_files) {}
+
+    bool parse_module(ModuleAST& mod, std::string& err) {
+        cur_mod_ = &mod;
+        while (!at_end()) {
+            skip_newlines();
+            if (at_end()) {
+                break;
+            }
+            bool        attr_exported = false;
+            std::string attr_section;
+            int64_t     attr_align    = 0;
+            bool        attr_packed   = false;
+            while (match(TokKind::At)) {
+                if (!check(TokKind::Ident)) {
+                    err = error_at("Expected attribute name after '@'");
+                    return false;
+                }
+                const std::string aname = advance().text;
+                if (aname == "export" || aname == "no_mangle") {
+                    attr_exported = true;
+                } else if (aname == "packed") {
+                    attr_packed = true;
+                } else if (aname == "section") {
+                    if (!match(TokKind::LParen) || !check(TokKind::StrLit)) {
+                        err = error_at("Expected '@section(\"...\")'");
+                        return false;
+                    }
+                    attr_section = advance().text;
+                    if (!match(TokKind::RParen)) {
+                        err = error_at("Expected ')' after @section(...)");
+                        return false;
+                    }
+                } else if (aname == "align") {
+                    if (!match(TokKind::LParen) || !check(TokKind::IntLit)) {
+                        err = error_at("Expected '@align(N)' attribute");
+                        return false;
+                    }
+                    attr_align = advance().int_val;
+                    if (!match(TokKind::RParen)) {
+                        err = error_at("Expected ')' after @align(N)");
+                        return false;
+                    }
+                } else {
+                    err = error_at("Unknown attribute '@" + aname + "'");
+                    return false;
+                }
+                skip_newlines();
+            }
+
+            if (match(TokKind::KwStruct)) {
+                if (!parse_struct_decl(mod, attr_align, attr_packed, err)) {
+                    return false;
+                }
+            } else if (match(TokKind::KwImport)) {
+                if (check(TokKind::Ident)) {
+                    mod.imported_modules.push_back(advance().text);
+                    consume_line_end();
+                    continue;
+                }
+                if (!check(TokKind::StrLit)) {
+                    err = error_at("Expected string path or module name after import");
+                    return false;
+                }
+                const std::string rel = advance().text;
+                consume_line_end();
+                if (!load_import(rel, mod, err)) {
+                    return false;
+                }
+            } else if (match(TokKind::KwExtern)) {
+                if (!parse_extern_block(mod, err)) {
+                    return false;
+                }
+            } else if (match(TokKind::KwConst) || match(TokKind::KwLet)) {
+                const bool is_mut = (tokens_[pos_ - 1].kind == TokKind::KwLet);
+                if (!check(TokKind::Ident)) {
+                    err = error_at("Expected name after 'const'/'let'");
+                    return false;
+                }
+                ConstDecl cd;
+                const Token nt = advance();
+                cd.name         = nt.text;
+                cd.line         = nt.line;
+                cd.is_exported  = attr_exported;
+                cd.is_mutable   = is_mut;
+                cd.section_name = attr_section;
+                if (match(TokKind::Colon)) {
+                    if (!parse_type(cd.type, err)) return false;
+                    cd.has_explicit_type = true;
+                }
+                if (!match(TokKind::Assign)) {
+                    err = error_at("Expected '=' in global declaration");
+                    return false;
+                }
+                cd.value = parse_expr(err);
+                if (!cd.value) return false;
+                consume_line_end();
+                mod.constants.push_back(std::move(cd));
+            } else if (match(TokKind::KwInline)) {
+                if (!match(TokKind::KwFn) && !match(TokKind::KwDef)) {
+                    err = error_at("Expected 'fn' or 'def' after 'inline'");
+                    return false;
+                }
+                FnDecl fn;
+                fn.is_inline    = true;
+                fn.is_exported  = attr_exported;
+                fn.section_name = attr_section;
+                if (!parse_fn_decl(fn, false, "", err)) {
+                    return false;
+                }
+                mod.functions.push_back(std::move(fn));
+            } else if (match(TokKind::KwFn) || match(TokKind::KwDef)) {
+                FnDecl fn;
+                fn.is_exported  = attr_exported;
+                fn.section_name = attr_section;
+                if (!parse_fn_decl(fn, false, "", err)) {
+                    return false;
+                }
+                mod.functions.push_back(std::move(fn));
+            } else {
+                err = error_at("Unexpected top-level token '" + peek().text + "'");
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    std::vector<Token>               tokens_;
+    size_t                           pos_ = 0;
+    std::string                      filename_;
+    std::vector<std::string>         include_dirs_;
+    std::unordered_set<std::string>& visited_files_;
+    ModuleAST*                       cur_mod_ = nullptr;
+
+    const Token& peek(size_t offset = 0) const {
+        const size_t idx = std::min(pos_ + offset, tokens_.size() - 1);
+        return tokens_[idx];
+    }
+    bool at_end() const { return peek().kind == TokKind::Eof; }
+    bool check(TokKind k) const { return peek().kind == k; }
+    const Token& advance() {
+        const Token& t = peek();
+        if (!at_end()) ++pos_;
+        return t;
+    }
+    bool match(TokKind k) {
+        if (check(k)) { advance(); return true; }
+        return false;
+    }
+    void skip_newlines() {
+        while (match(TokKind::Newline)) {}
+    }
+    void consume_line_end() {
+        while (match(TokKind::Newline)) {}
+    }
+    std::string error_at(const std::string& msg) const {
+        return filename_ + ":" + std::to_string(peek().line) + ": " + msg;
+    }
+
+    bool parse_type(F1uxType& out, std::string& err) {
+        if (!check(TokKind::Ident)) {
+            err = error_at("Expected type name");
+            return false;
+        }
+        const std::string name = advance().text;
+        if (name == "void")  { out = F1uxType::make(TypeKind::Void); return true; }
+        if (name == "i8")    { out = F1uxType::make(TypeKind::I8);   return true; }
+        if (name == "i16")   { out = F1uxType::make(TypeKind::I16);  return true; }
+        if (name == "i32")   { out = F1uxType::make(TypeKind::I32);  return true; }
+        if (name == "i64")   { out = F1uxType::make(TypeKind::I64);  return true; }
+        if (name == "u8")    { out = F1uxType::make(TypeKind::U8);   return true; }
+        if (name == "u16")   { out = F1uxType::make(TypeKind::U16);  return true; }
+        if (name == "u32")   { out = F1uxType::make(TypeKind::U32);  return true; }
+        if (name == "u64")   { out = F1uxType::make(TypeKind::U64);  return true; }
+        if (name == "f32")   { out = F1uxType::make(TypeKind::F32);  return true; }
+        if (name == "f64")   { out = F1uxType::make(TypeKind::F64);  return true; }
+        if (name == "bool")  { out = F1uxType::make(TypeKind::Bool); return true; }
+        if (name == "str")   { out = F1uxType::make(TypeKind::Str);  return true; }
+        if (name == "vec2")  { out = F1uxType::make(TypeKind::Vec2); return true; }
+        if (name == "vec3")  { out = F1uxType::make(TypeKind::Vec3); return true; }
+        if (name == "vec4")  { out = F1uxType::make(TypeKind::Vec4); return true; }
+        if (name == "mat4")  { out = F1uxType::make(TypeKind::Mat4); return true; }
+
+        if (name == "arr") {
+            if (!match(TokKind::LBracket)) {
+                err = error_at("Expected '[' after 'arr'");
+                return false;
+            }
+            F1uxType elem;
+            if (!parse_type(elem, err)) return false;
+            if (!match(TokKind::Comma) || !check(TokKind::IntLit)) {
+                err = error_at("Expected ', N' in arr[T, N]");
+                return false;
+            }
+            const int64_t n = advance().int_val;
+            if (!match(TokKind::RBracket)) {
+                err = error_at("Expected ']' in arr[T, N]");
+                return false;
+            }
+            out = F1uxType::make_array(elem, n);
+            return true;
+        }
+
+        if (name == "slice") {
+            if (!match(TokKind::LBracket)) {
+                err = error_at("Expected '[' after 'slice'");
+                return false;
+            }
+            F1uxType elem;
+            if (!parse_type(elem, err)) return false;
+            if (!match(TokKind::RBracket)) {
+                err = error_at("Expected ']' in slice[T]");
+                return false;
+            }
+            out = F1uxType::make_slice(elem);
+            return true;
+        }
+
+        if (cur_mod_) {
+            for (const auto& sd : cur_mod_->structs) {
+                if (sd.name == name) {
+                    out.kind         = TypeKind::Struct;
+                    out.struct_name  = sd.name;
+                    out.struct_size  = sd.size_bytes;
+                    out.struct_align = sd.align_bytes;
+                    return true;
+                }
+            }
+        }
+
+        if (name == "ptr") {
+            if (!match(TokKind::LBracket)) {
+                out = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                return true;
+            }
+            F1uxType inner;
+            if (!parse_type(inner, err)) return false;
+            if (!match(TokKind::RBracket)) {
+                err = error_at("Expected ']' in ptr[T]");
+                return false;
+            }
+            out = F1uxType::make_ptr(inner);
+            return true;
+        }
+
+        if (name == "tensor") {
+            if (!match(TokKind::LBracket)) {
+                out = F1uxType::make_tensor({});
+                return true;
+            }
+            F1uxType elem_type;
+            if (!parse_type(elem_type, err)) return false;
+            std::vector<int64_t> dims;
+            while (match(TokKind::Comma)) {
+                if (!check(TokKind::IntLit)) {
+                    err = error_at("Expected integer dimension in tensor[f32, D1, ...]");
+                    return false;
+                }
+                dims.push_back(advance().int_val);
+            }
+            if (!match(TokKind::RBracket)) {
+                err = error_at("Expected ']' in tensor[...]");
+                return false;
+            }
+            out = F1uxType::make_tensor(std::move(dims));
+            return true;
+        }
+
+        err = error_at("Unknown type '" + name + "'");
+        return false;
+    }
+
+    bool load_import(const std::string& rel_path, ModuleAST& mod, std::string& err) {
+        fs::path resolved;
+        const fs::path base_dir = fs::path(filename_).parent_path();
+        if (!base_dir.empty() && fs::exists(base_dir / rel_path)) {
+            resolved = base_dir / rel_path;
+        } else if (fs::exists(rel_path)) {
+            resolved = rel_path;
+        } else {
+            for (const auto& dir : include_dirs_) {
+                if (fs::exists(fs::path(dir) / rel_path)) {
+                    resolved = fs::path(dir) / rel_path;
+                    break;
+                }
+            }
+        }
+        if (resolved.empty()) {
+            err = error_at("Cannot find imported file: " + rel_path);
+            return false;
+        }
+
+        const std::string canon = fs::weakly_canonical(resolved).string();
+        if (visited_files_.count(canon) != 0) {
+            return true;
+        }
+        visited_files_.insert(canon);
+        mod.imported_files.push_back(canon);
+
+        std::ifstream ifs(resolved);
+        if (!ifs.is_open()) {
+            err = error_at("Cannot open imported file: " + resolved.string());
+            return false;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+
+        std::vector<Token> imp_tokens;
+        if (!lex_source(ss.str(), imp_tokens, err)) {
+            err = resolved.string() + ": " + err;
+            return false;
+        }
+        Parser sub(std::move(imp_tokens), resolved.string(), include_dirs_, visited_files_);
+        return sub.parse_module(mod, err);
+    }
+
+    bool parse_struct_decl(ModuleAST& mod, int64_t explicit_align, bool is_packed, std::string& err) {
+        if (!check(TokKind::Ident)) {
+            err = error_at("Expected struct name");
+            return false;
+        }
+        StructDecl sd;
+        const Token nt = advance();
+        sd.name      = nt.text;
+        sd.line      = nt.line;
+        sd.is_packed = is_packed;
+        if (!match(TokKind::Colon)) {
+            err = error_at("Expected ':' after struct name");
+            return false;
+        }
+        skip_newlines();
+        if (!match(TokKind::Indent)) {
+            err = error_at("Expected indented fields in struct");
+            return false;
+        }
+        int64_t off = 0;
+        int64_t max_align = (explicit_align > 0) ? explicit_align : 1;
+        while (!check(TokKind::Dedent) && !at_end()) {
+            skip_newlines();
+            if (check(TokKind::Dedent) || at_end()) break;
+            if (!check(TokKind::Ident)) {
+                err = error_at("Expected field name in struct");
+                return false;
+            }
+            StructField f;
+            f.name = advance().text;
+            if (!match(TokKind::Colon)) {
+                err = error_at("Expected ':' after struct field name");
+                return false;
+            }
+            if (!parse_type(f.type, err)) return false;
+            if (match(TokKind::Assign)) {
+                f.default_val = parse_expr(err);
+                if (!f.default_val) return false;
+            }
+            consume_line_end();
+            const int64_t fa = is_packed ? 1 : std::max<int64_t>(1, f.type.align_bytes());
+            max_align = std::max(max_align, fa);
+            off = (off + fa - 1) / fa * fa;
+            f.offset = off;
+            off += f.type.size_bytes();
+            sd.fields.push_back(std::move(f));
+        }
+        match(TokKind::Dedent);
+        sd.align_bytes = is_packed ? 1 : std::max<int64_t>(8, max_align);
+        sd.size_bytes  = is_packed ? std::max<int64_t>(1, off)
+                                   : std::max<int64_t>(8, (off + max_align - 1) / max_align * max_align);
+        mod.structs.push_back(std::move(sd));
+        return true;
+    }
+
+    bool parse_extern_block(ModuleAST& mod, std::string& err) {
+        std::string lib_name = "c";
+        if (check(TokKind::StrLit)) {
+            lib_name = advance().text;
+        }
+        if (!lib_name.empty() &&
+            std::find(mod.linked_libs.begin(), mod.linked_libs.end(), lib_name) == mod.linked_libs.end()) {
+            mod.linked_libs.push_back(lib_name);
+        }
+
+        if (!match(TokKind::Colon)) {
+            if (match(TokKind::KwFn) || match(TokKind::KwDef)) {
+                FnDecl fn;
+                if (!parse_fn_decl(fn, true, lib_name, err)) return false;
+                mod.functions.push_back(std::move(fn));
+                return true;
+            }
+            err = error_at("Expected ':' or 'fn' after extern");
+            return false;
+        }
+
+        skip_newlines();
+        if (!match(TokKind::Indent)) {
+            err = error_at("Expected indented declarations inside extern block");
+            return false;
+        }
+        while (!check(TokKind::Dedent) && !at_end()) {
+            skip_newlines();
+            if (check(TokKind::Dedent) || at_end()) break;
+            if (!match(TokKind::KwFn) && !match(TokKind::KwDef)) {
+                err = error_at("Expected 'fn' declaration in extern block");
+                return false;
+            }
+            FnDecl fn;
+            if (!parse_fn_decl(fn, true, lib_name, err)) return false;
+            mod.functions.push_back(std::move(fn));
+        }
+        match(TokKind::Dedent);
+        return true;
+    }
+
+    bool parse_fn_decl(FnDecl& fn, bool is_extern, const std::string& extern_lib, std::string& err) {
+        if (!check(TokKind::Ident)) {
+            err = error_at("Expected function name");
+            return false;
+        }
+        const Token name_tok = advance();
+        fn.name       = name_tok.text;
+        fn.line       = name_tok.line;
+        fn.is_extern  = is_extern;
+        fn.extern_lib = extern_lib;
+
+        if (!match(TokKind::LParen)) {
+            err = error_at("Expected '(' after function name");
+            return false;
+        }
+
+        if (!check(TokKind::RParen)) {
+            do {
+                if (match(TokKind::Ellipsis)) {
+                    fn.is_variadic = true;
+                    break;
+                }
+                if (!check(TokKind::Ident)) {
+                    err = error_at("Expected parameter name");
+                    return false;
+                }
+                ParamDecl p;
+                p.name = advance().text;
+                if (match(TokKind::Colon)) {
+                    if (!parse_type(p.type, err)) return false;
+                } else {
+                    p.type = F1uxType::make(TypeKind::I64);
+                }
+                if (match(TokKind::Assign)) {
+                    p.default_val = parse_expr(err);
+                    if (!p.default_val) return false;
+                }
+                fn.params.push_back(std::move(p));
+            } while (match(TokKind::Comma));
+        }
+        if (!match(TokKind::RParen)) {
+            err = error_at("Expected ')' after parameter list");
+            return false;
+        }
+
+        if (match(TokKind::Arrow)) {
+            if (!parse_type(fn.return_type, err)) return false;
+        } else {
+            fn.return_type = (fn.name == "main")
+                ? F1uxType::make(TypeKind::I32)
+                : F1uxType::make(TypeKind::Void);
+        }
+
+        if (is_extern) {
+            consume_line_end();
+            return true;
+        }
+
+        if (!match(TokKind::Colon)) {
+            err = error_at("Expected ':' before function body");
+            return false;
+        }
+        return parse_block(fn.body, err);
+    }
+
+    bool parse_block(std::vector<std::unique_ptr<Stmt>>& out_stmts, std::string& err) {
+        skip_newlines();
+        if (!match(TokKind::Indent)) {
+            err = error_at("Expected indented block");
+            return false;
+        }
+        while (!check(TokKind::Dedent) && !at_end()) {
+            skip_newlines();
+            if (check(TokKind::Dedent) || at_end()) break;
+            auto st = parse_stmt(err);
+            if (!st) return false;
+            out_stmts.push_back(std::move(st));
+        }
+        match(TokKind::Dedent);
+        return true;
+    }
+
+    std::unique_ptr<Stmt> parse_stmt(std::string& err) {
+        const int ln = peek().line;
+
+        if (match(TokKind::KwReturn)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::Return;
+            st->line = ln;
+            if (!check(TokKind::Newline) && !check(TokKind::Dedent) && !at_end()) {
+                st->expr = parse_expr(err);
+                if (!st->expr) return nullptr;
+            }
+            consume_line_end();
+            return st;
+        }
+        if (match(TokKind::KwBreak)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::Break;
+            st->line = ln;
+            consume_line_end();
+            return st;
+        }
+        if (match(TokKind::KwContinue)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::Continue;
+            st->line = ln;
+            consume_line_end();
+            return st;
+        }
+        if (match(TokKind::KwPass)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::Pass;
+            st->line = ln;
+            consume_line_end();
+            return st;
+        }
+        if (match(TokKind::KwIf)) {
+            return parse_if_stmt(ln, err);
+        }
+        if (match(TokKind::KwWhile)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::While;
+            st->line = ln;
+            st->expr = parse_expr(err);
+            if (!st->expr) return nullptr;
+            if (!match(TokKind::Colon)) {
+                err = error_at("Expected ':' after while condition");
+                return nullptr;
+            }
+            if (!parse_block(st->body, err)) return nullptr;
+            return st;
+        }
+        if (match(TokKind::KwFor)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::ForRange;
+            st->line = ln;
+            if (!check(TokKind::Ident)) {
+                err = error_at("Expected loop variable name after 'for'");
+                return nullptr;
+            }
+            st->var_name = advance().text;
+            if (!match(TokKind::KwIn)) {
+                err = error_at("Expected 'in' after loop variable");
+                return nullptr;
+            }
+            if (match(TokKind::KwRange)) {
+                if (!match(TokKind::LParen)) {
+                    err = error_at("Expected '(' after 'range'");
+                    return nullptr;
+                }
+                auto first = parse_expr(err);
+                if (!first) return nullptr;
+                if (match(TokKind::Comma)) {
+                    st->range_start = std::move(first);
+                    st->range_end   = parse_expr(err);
+                    if (!st->range_end) return nullptr;
+                } else {
+                    auto zero = std::make_unique<Expr>();
+                    zero->kind    = Expr::Kind::IntLit;
+                    zero->int_val = 0;
+                    zero->line    = ln;
+                    st->range_start = std::move(zero);
+                    st->range_end   = std::move(first);
+                }
+                if (!match(TokKind::RParen) || !match(TokKind::Colon)) {
+                    err = error_at("Expected '):' after range(...)");
+                    return nullptr;
+                }
+            } else {
+                st->range_start = parse_expr(err);
+                if (!st->range_start) return nullptr;
+                if (match(TokKind::DotDotEq)) {
+                    st->range_inclusive = true;
+                } else if (!match(TokKind::DotDot)) {
+                    err = error_at("Expected '..' or '..=' in for range loop");
+                    return nullptr;
+                }
+                st->range_end = parse_expr(err);
+                if (!st->range_end) return nullptr;
+                if (match(TokKind::KwStep)) {
+                    st->range_step = parse_expr(err);
+                    if (!st->range_step) return nullptr;
+                }
+                if (!match(TokKind::Colon)) {
+                    err = error_at("Expected ':' after for range");
+                    return nullptr;
+                }
+            }
+            if (!parse_block(st->body, err)) return nullptr;
+            return st;
+        }
+
+        if (match(TokKind::KwLet)) {
+            if (!check(TokKind::Ident)) {
+                err = error_at("Expected variable name after 'let'");
+                return nullptr;
+            }
+            auto st = std::make_unique<Stmt>();
+            st->kind     = Stmt::Kind::VarDecl;
+            st->line     = ln;
+            st->var_name = advance().text;
+            if (match(TokKind::Colon)) {
+                if (!parse_type(st->var_type, err)) return nullptr;
+                st->has_explicit_type = true;
+            }
+            if (match(TokKind::Assign)) {
+                st->expr = parse_expr(err);
+                if (!st->expr) return nullptr;
+            }
+            consume_line_end();
+            return st;
+        }
+
+        if (match(TokKind::KwConst)) {
+            if (!check(TokKind::Ident)) {
+                err = error_at("Expected constant name after 'const'");
+                return nullptr;
+            }
+            auto st = std::make_unique<Stmt>();
+            st->kind     = Stmt::Kind::VarDecl;
+            st->line     = ln;
+            st->var_name = advance().text;
+            if (match(TokKind::Colon)) {
+                if (!parse_type(st->var_type, err)) return nullptr;
+                st->has_explicit_type = true;
+            }
+            if (!match(TokKind::Assign)) {
+                err = error_at("Expected '=' in const declaration");
+                return nullptr;
+            }
+            st->expr = parse_expr(err);
+            if (!st->expr) return nullptr;
+            consume_line_end();
+            return st;
+        }
+
+        if (check(TokKind::Ident) && peek(1).kind == TokKind::Colon) {
+            auto st = std::make_unique<Stmt>();
+            st->kind              = Stmt::Kind::VarDecl;
+            st->line              = ln;
+            st->var_name          = advance().text;
+            st->has_explicit_type = true;
+            advance();
+            if (!parse_type(st->var_type, err)) return nullptr;
+            if (match(TokKind::Assign)) {
+                st->expr = parse_expr(err);
+                if (!st->expr) return nullptr;
+            }
+            consume_line_end();
+            return st;
+        }
+
+        if (check(TokKind::Ident) && peek(1).kind == TokKind::Assign) {
+            auto st = std::make_unique<Stmt>();
+            st->kind     = Stmt::Kind::Assign;
+            st->line     = ln;
+            st->var_name = advance().text;
+            advance();
+            st->expr = parse_expr(err);
+            if (!st->expr) return nullptr;
+            consume_line_end();
+            return st;
+        }
+
+        if (check(TokKind::Ident) &&
+            (peek(1).kind == TokKind::PlusEq || peek(1).kind == TokKind::MinusEq ||
+             peek(1).kind == TokKind::StarEq || peek(1).kind == TokKind::SlashEq ||
+             peek(1).kind == TokKind::PercentEq)) {
+            auto st = std::make_unique<Stmt>();
+            st->kind     = Stmt::Kind::Assign;
+            st->line     = ln;
+            st->var_name = advance().text;
+            const Token op = advance();
+            auto rhs = parse_expr(err);
+            if (!rhs) return nullptr;
+            auto var_ref = std::make_unique<Expr>();
+            var_ref->kind = Expr::Kind::Var;
+            var_ref->str_val = st->var_name;
+            var_ref->line = ln;
+            auto bin = std::make_unique<Expr>();
+            bin->kind = Expr::Kind::Binary;
+            bin->op   = op.text.substr(0, 1);
+            bin->line = ln;
+            bin->lhs  = std::move(var_ref);
+            bin->rhs  = std::move(rhs);
+            st->expr  = std::move(bin);
+            consume_line_end();
+            return st;
+        }
+
+        auto expr = parse_expr(err);
+        if (!expr) return nullptr;
+        if (check(TokKind::Assign) || check(TokKind::PlusEq) || check(TokKind::MinusEq) ||
+            check(TokKind::StarEq) || check(TokKind::SlashEq) || check(TokKind::PercentEq)) {
+            const Token op = advance();
+            auto rhs = parse_expr(err);
+            if (!rhs) return nullptr;
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::Assign;
+            st->line = ln;
+            if (op.kind != TokKind::Assign) {
+                st->assign_op = op.text.substr(0, 1);
+            }
+            if (expr->kind == Expr::Kind::Var) {
+                st->var_name = expr->str_val;
+            } else {
+                st->lhs_expr = std::move(expr);
+            }
+            st->expr = std::move(rhs);
+            consume_line_end();
+            return st;
+        }
+        auto st = std::make_unique<Stmt>();
+        st->kind = Stmt::Kind::ExprStmt;
+        st->line = ln;
+        st->expr = std::move(expr);
+        consume_line_end();
+        return st;
+    }
+
+    std::unique_ptr<Stmt> parse_if_stmt(int ln, std::string& err) {
+        auto st = std::make_unique<Stmt>();
+        st->kind = Stmt::Kind::If;
+        st->line = ln;
+        st->expr = parse_expr(err);
+        if (!st->expr) return nullptr;
+        if (!match(TokKind::Colon)) {
+            err = error_at("Expected ':' after if condition");
+            return nullptr;
+        }
+        if (!parse_block(st->body, err)) return nullptr;
+        skip_newlines();
+        if (match(TokKind::KwElif)) {
+            auto elif_st = parse_if_stmt(peek().line, err);
+            if (!elif_st) return nullptr;
+            st->else_body.push_back(std::move(elif_st));
+        } else if (match(TokKind::KwElse)) {
+            if (!match(TokKind::Colon)) {
+                err = error_at("Expected ':' after else");
+                return nullptr;
+            }
+            if (!parse_block(st->else_body, err)) return nullptr;
+        }
+        return st;
+    }
+
+    std::unique_ptr<Expr> parse_expr(std::string& err) { return parse_or(err); }
+
+    std::unique_ptr<Expr> parse_or(std::string& err) {
+        auto lhs = parse_and(err);
+        if (!lhs) return nullptr;
+        while (match(TokKind::KwOr)) {
+            const int ln = peek().line;
+            auto rhs = parse_and(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = "or";
+            e->line = ln;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_and(std::string& err) {
+        auto lhs = parse_eq(err);
+        if (!lhs) return nullptr;
+        while (match(TokKind::KwAnd)) {
+            const int ln = peek().line;
+            auto rhs = parse_eq(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = "and";
+            e->line = ln;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_eq(std::string& err) {
+        auto lhs = parse_cmp(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Eq) || check(TokKind::Neq)) {
+            const Token op = advance();
+            auto rhs = parse_cmp(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_cmp(std::string& err) {
+        auto lhs = parse_bitor(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Lt) || check(TokKind::Le) || check(TokKind::Gt) || check(TokKind::Ge)) {
+            const Token op = advance();
+            auto rhs = parse_bitor(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_bitor(std::string& err) {
+        auto lhs = parse_bitxor(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Pipe)) {
+            const Token op = advance();
+            auto rhs = parse_bitxor(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_bitxor(std::string& err) {
+        auto lhs = parse_bitand(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Caret)) {
+            const Token op = advance();
+            auto rhs = parse_bitand(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_bitand(std::string& err) {
+        auto lhs = parse_shift(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Amp)) {
+            const Token op = advance();
+            auto rhs = parse_shift(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_shift(std::string& err) {
+        auto lhs = parse_add(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Shl) || check(TokKind::Shr)) {
+            const Token op = advance();
+            auto rhs = parse_add(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_add(std::string& err) {
+        auto lhs = parse_mul(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Plus) || check(TokKind::Minus)) {
+            const Token op = advance();
+            auto rhs = parse_mul(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_mul(std::string& err) {
+        auto lhs = parse_pow(err);
+        if (!lhs) return nullptr;
+        while (check(TokKind::Star) || check(TokKind::Slash) || check(TokKind::Percent) || check(TokKind::At)) {
+            const Token op = advance();
+            auto rhs = parse_pow(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            lhs = std::move(e);
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_pow(std::string& err) {
+        auto lhs = parse_unary(err);
+        if (!lhs) return nullptr;
+        if (check(TokKind::StarStar)) {
+            const Token op = advance();
+            auto rhs = parse_pow(err);
+            if (!rhs) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(lhs);
+            e->rhs  = std::move(rhs);
+            return e;
+        }
+        return lhs;
+    }
+
+    std::unique_ptr<Expr> parse_unary(std::string& err) {
+        if (check(TokKind::Minus) || check(TokKind::Bang) || check(TokKind::KwNot) ||
+            check(TokKind::Tilde) || check(TokKind::Amp) || check(TokKind::Star)) {
+            const Token op = advance();
+            auto sub = parse_unary(err);
+            if (!sub) return nullptr;
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::Unary;
+            e->op   = op.text;
+            e->line = op.line;
+            e->lhs  = std::move(sub);
+            return e;
+        }
+        return parse_postfix(err);
+    }
+
+    std::unique_ptr<Expr> parse_postfix(std::string& err) {
+        auto expr = parse_primary(err);
+        if (!expr) return nullptr;
+
+        while (true) {
+            if (match(TokKind::KwAs)) {
+                F1uxType t;
+                if (!parse_type(t, err)) return nullptr;
+                auto cast = std::make_unique<Expr>();
+                cast->kind        = Expr::Kind::Cast;
+                cast->line        = expr->line;
+                cast->lhs         = std::move(expr);
+                cast->target_type = std::move(t);
+                expr = std::move(cast);
+            } else if (match(TokKind::Dot)) {
+                if (!check(TokKind::Ident)) {
+                    err = error_at("Expected field or method name after '.'");
+                    return nullptr;
+                }
+                const Token fld = advance();
+                /* '[' после поля — это generic-вызов field[T](...) только если
+                   после ']' действительно идёт '('. Иначе это обычная индексация:
+                   st.lines[i], buf.arr[0] и т.п. */
+                bool is_generic = false;
+                F1uxType tparam;
+                size_t save_pos = pos_;
+                if (check(TokKind::LBracket)) {
+                    advance();
+                    std::string t_err;
+                    if (parse_type(tparam, t_err) && check(TokKind::RBracket)) {
+                        advance();
+                        if (check(TokKind::LParen)) {
+                            is_generic = true;
+                        } else {
+                            pos_ = save_pos;
+                        }
+                    } else {
+                        pos_ = save_pos;
+                    }
+                } else if (check(TokKind::LParen)) {
+                    is_generic = true;
+                }
+                if (is_generic) {
+                    if (!match(TokKind::LParen)) {
+                        err = error_at("Expected '(' after method name");
+                        return nullptr;
+                    }
+                    std::vector<std::unique_ptr<Expr>> args;
+                    std::vector<std::string> arg_names;
+                    if (!check(TokKind::RParen)) {
+                        do {
+                            std::string aname;
+                            if (check(TokKind::Ident) && peek(1).kind == TokKind::Assign) {
+                                aname = advance().text;
+                                advance();
+                            }
+                            auto arg = parse_expr(err);
+                            if (!arg) return nullptr;
+                            args.push_back(std::move(arg));
+                            arg_names.push_back(std::move(aname));
+                        } while (match(TokKind::Comma));
+                    }
+                    if (!match(TokKind::RParen)) {
+                        err = error_at("Expected ')' after method arguments");
+                        return nullptr;
+                    }
+                    auto mc = std::make_unique<Expr>();
+                    mc->kind        = Expr::Kind::MethodCall;
+                    mc->op          = fld.text;
+                    mc->line        = fld.line;
+                    mc->lhs         = std::move(expr);
+                    mc->args        = std::move(args);
+                    mc->arg_names   = std::move(arg_names);
+                    mc->target_type = std::move(tparam);
+                    expr = std::move(mc);
+                } else {
+                    auto access = std::make_unique<Expr>();
+                    access->kind = Expr::Kind::Unary;
+                    access->op   = "." + fld.text;
+                    access->line = fld.line;
+                    access->lhs  = std::move(expr);
+                    expr = std::move(access);
+                }
+            } else if (match(TokKind::LBracket)) {
+                auto idx = parse_expr(err);
+                if (!idx) return nullptr;
+                if (match(TokKind::DotDot)) {
+                    auto end_e = parse_expr(err);
+                    if (!end_e) return nullptr;
+                    if (!match(TokKind::RBracket)) {
+                        err = error_at("Expected ']' after slice range");
+                        return nullptr;
+                    }
+                    auto sl = std::make_unique<Expr>();
+                    sl->kind = Expr::Kind::SliceExpr;
+                    sl->line = expr->line;
+                    sl->lhs  = std::move(expr);
+                    sl->args.push_back(std::move(idx));
+                    sl->args.push_back(std::move(end_e));
+                    expr = std::move(sl);
+                } else {
+                    if (!match(TokKind::RBracket)) {
+                        err = error_at("Expected ']' after index");
+                        return nullptr;
+                    }
+                    auto ix = std::make_unique<Expr>();
+                    ix->kind = Expr::Kind::Index;
+                    ix->line = expr->line;
+                    ix->lhs  = std::move(expr);
+                    ix->rhs  = std::move(idx);
+                    expr = std::move(ix);
+                }
+            } else {
+                break;
+            }
+        }
+        return expr;
+    }
+
+    std::unique_ptr<Expr> parse_primary(std::string& err) {
+        const Token& t = peek();
+
+        if (match(TokKind::IntLit)) {
+            auto e = std::make_unique<Expr>();
+            e->kind       = Expr::Kind::IntLit;
+            e->int_val    = t.int_val;
+            e->has_suffix = t.has_suffix;
+            e->lit_type   = t.suffix_type;
+            e->line       = t.line;
+            return e;
+        }
+        if (match(TokKind::FloatLit)) {
+            auto e = std::make_unique<Expr>();
+            e->kind       = Expr::Kind::FloatLit;
+            e->float_val  = t.float_val;
+            e->has_suffix = t.has_suffix;
+            e->lit_type   = t.suffix_type;
+            e->line       = t.line;
+            return e;
+        }
+        if (match(TokKind::KwTrue)) {
+            auto e = std::make_unique<Expr>();
+            e->kind     = Expr::Kind::BoolLit;
+            e->bool_val = true;
+            e->line     = t.line;
+            return e;
+        }
+        if (match(TokKind::KwFalse)) {
+            auto e = std::make_unique<Expr>();
+            e->kind     = Expr::Kind::BoolLit;
+            e->bool_val = false;
+            e->line     = t.line;
+            return e;
+        }
+        if (match(TokKind::StrLit)) {
+            auto e = std::make_unique<Expr>();
+            e->kind    = Expr::Kind::StrLit;
+            e->str_val = t.text;
+            e->line    = t.line;
+            return e;
+        }
+        if (match(TokKind::LBracket)) {
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::ArrayLit;
+            e->line = t.line;
+            if (!check(TokKind::RBracket)) {
+                do {
+                    auto item = parse_expr(err);
+                    if (!item) return nullptr;
+                    e->args.push_back(std::move(item));
+                } while (match(TokKind::Comma));
+            }
+            if (!match(TokKind::RBracket)) {
+                err = error_at("Expected ']' after array literal");
+                return nullptr;
+            }
+            return e;
+        }
+        if (match(TokKind::LParen)) {
+            auto inner = parse_expr(err);
+            if (!inner) return nullptr;
+            if (!match(TokKind::RParen)) {
+                err = error_at("Expected ')'");
+                return nullptr;
+            }
+            return inner;
+        }
+
+        if (check(TokKind::Ident)) {
+            const Token id = advance();
+
+            if (id.text == "sizeof" && match(TokKind::LBracket)) {
+                F1uxType st_type;
+                if (!parse_type(st_type, err)) return nullptr;
+                if (!match(TokKind::RBracket)) {
+                    err = error_at("Expected ']' in sizeof[T]");
+                    return nullptr;
+                }
+                if (match(TokKind::LParen)) {
+                    if (!match(TokKind::RParen)) {
+                        err = error_at("Expected '()' after sizeof[T]");
+                        return nullptr;
+                    }
+                }
+                auto e = std::make_unique<Expr>();
+                e->kind        = Expr::Kind::SizeOf;
+                e->line        = id.line;
+                e->target_type = std::move(st_type);
+                return e;
+            }
+
+            if (id.text == "tensor" && match(TokKind::LBracket)) {
+                F1uxType elem;
+                if (!parse_type(elem, err)) return nullptr;
+                std::vector<int64_t> dims;
+                while (match(TokKind::Comma)) {
+                    if (!check(TokKind::IntLit)) {
+                        err = error_at("Expected integer dimension in tensor[...]");
+                        return nullptr;
+                    }
+                    dims.push_back(advance().int_val);
+                }
+                if (!match(TokKind::RBracket)) {
+                    err = error_at("Expected ']' in tensor[...]");
+                    return nullptr;
+                }
+                if (match(TokKind::LParen)) {
+                    if (!match(TokKind::RParen)) {
+                        err = error_at("Expected '()' after tensor[...]");
+                        return nullptr;
+                    }
+                }
+                auto e = std::make_unique<Expr>();
+                e->kind        = Expr::Kind::TensorAlloc;
+                e->line        = id.line;
+                e->target_type = F1uxType::make_tensor(std::move(dims));
+                return e;
+            }
+
+            if (match(TokKind::LParen)) {
+                std::vector<std::unique_ptr<Expr>> args;
+                std::vector<std::string> arg_names;
+                if (!check(TokKind::RParen)) {
+                    do {
+                        std::string aname;
+                        if (check(TokKind::Ident) && peek(1).kind == TokKind::Assign) {
+                            aname = advance().text;
+                            advance();
+                        }
+                        auto arg = parse_expr(err);
+                        if (!arg) return nullptr;
+                        args.push_back(std::move(arg));
+                        arg_names.push_back(std::move(aname));
+                    } while (match(TokKind::Comma));
+                }
+                if (!match(TokKind::RParen)) {
+                    err = error_at("Expected ')' after arguments");
+                    return nullptr;
+                }
+                if (id.text == "vec2" || id.text == "vec3" || id.text == "vec4") {
+                    auto e = std::make_unique<Expr>();
+                    e->kind = Expr::Kind::VecCtor;
+                    e->op   = id.text;
+                    e->line = id.line;
+                    e->args = std::move(args);
+                    return e;
+                }
+                auto e = std::make_unique<Expr>();
+                e->kind      = Expr::Kind::Call;
+                e->str_val   = id.text;
+                e->line      = id.line;
+                e->args      = std::move(args);
+                e->arg_names = std::move(arg_names);
+                return e;
+            }
+
+            auto e = std::make_unique<Expr>();
+            e->kind    = Expr::Kind::Var;
+            e->str_val = id.text;
+            e->line    = id.line;
+            return e;
+        }
+
+        err = error_at("Unexpected token in expression: '" + t.text + "'");
+        return nullptr;
+    }
+};
+
+struct FnSig {
+    std::string           c_name;
+    std::vector<F1uxType> params;
+    F1uxType              ret;
+    bool                  is_variadic = false;
+};
+
+struct LocalVar {
+    F1uxType type;
+    int64_t  rbp_offset = 0;
+};
+
+struct StringLiteral {
+    std::string label;
+    std::string value;
+};
+
+struct FloatLiteral {
+    std::string label;
+    uint64_t    bits   = 0;
+    bool        is_f64 = true;
+};
+
+class X64Emitter {
+public:
+    X64Emitter(const ModuleAST& mod, const CodegenOptions& opts)
+        : mod_(mod), opts_(opts), abi_(Codegen::abi_for_target(opts.target)) {
+        register_builtin_sigs();
+        for (const auto& fn : mod_.functions) {
+            FnSig sig;
+            sig.c_name      = fn.name;
+            sig.ret         = fn.return_type;
+            sig.is_variadic = fn.is_variadic;
+            for (const auto& p : fn.params) {
+                sig.params.push_back(p.type);
+            }
+            fn_sigs_[fn.name] = std::move(sig);
+            fn_decls_[fn.name] = &fn;
+        }
+        for (const auto& c : mod_.constants) {
+            const_decls_[c.name] = &c;
+        }
+        for (const auto& s : mod_.structs) {
+            struct_decls_[s.name] = &s;
+        }
+    }
+
+    bool emit(std::string& out_asm, std::string& out_error) {
+        if (opts_.kernel_mode && !validate_kernel_mode(out_error)) {
+            return false;
+        }
+        std::ostringstream code;
+        for (const auto& fn : mod_.functions) {
+            if (fn.is_extern) {
+                continue;
+            }
+            if (!emit_function(fn, code, out_error)) {
+                return false;
+            }
+        }
+
+        std::ostringstream full;
+        full << ".intel_syntax noprefix\n";
+        if (opts_.emit_comments) {
+            full << "# Generated by F1ux Codegen (target="
+                 << target_platform_name(opts_.target) << ")\n";
+            for (const auto& fn : mod_.functions) {
+                if (fn.is_extern) {
+                    full << "# extern \"" << fn.extern_lib << "\" " << fn.name << "\n";
+                }
+            }
+        }
+
+        emit_rodata_section(full);
+        emit_global_data_sections(full);
+        emit_text_header(full);
+        full << code.str();
+
+        if (abi_ == TargetABI::LinuxSysV) {
+            full << "\n.section .note.GNU-stack,\"\",@progbits\n";
+        }
+
+        out_asm = full.str();
+        return true;
+    }
+
+private:
+    const ModuleAST&                       mod_;
+    const CodegenOptions&                  opts_;
+    TargetABI                              abi_;
+    std::unordered_map<std::string, FnSig> fn_sigs_;
+    std::unordered_map<std::string, const FnDecl*> fn_decls_;
+    std::unordered_map<std::string, const ConstDecl*> const_decls_;
+    std::unordered_map<std::string, const StructDecl*> struct_decls_;
+    std::vector<StringLiteral>             str_lits_;
+    std::vector<FloatLiteral>              float_lits_;
+    int                                    label_seq_ = 0;
+
+    std::ostringstream                             body_os_;
+    std::unordered_map<std::string, LocalVar>      locals_;
+    std::vector<std::pair<std::string, std::string>> loop_labels_;
+    std::string                                    cur_epilogue_label_;
+    int64_t                                        cur_stack_bytes_    = 0;
+    int64_t                                        max_out_stack_args_ = 0;
+    bool                                           has_hidden_sret_    = false;
+    int64_t                                        hidden_sret_slot_   = 0;
+    F1uxType                                       cur_ret_type_       = F1uxType::make(TypeKind::Void);
+
+    std::string lbl_prefix() const {
+        return (abi_ == TargetABI::MacosSysV) ? "L" : ".L";
+    }
+    std::string new_label(const std::string& hint) {
+        return lbl_prefix() + hint + "_" + std::to_string(label_seq_++);
+    }
+    std::string mangle_sym(const std::string& name) const {
+        return (abi_ == TargetABI::MacosSysV) ? ("_" + name) : name;
+    }
+
+    std::string intern_string(const std::string& val) {
+        for (const auto& s : str_lits_) {
+            if (s.value == val) return s.label;
+        }
+        const std::string lbl = new_label("str");
+        str_lits_.push_back({lbl, val});
+        return lbl;
+    }
+
+    std::string intern_f64(double v) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (const auto& fl : float_lits_) {
+            if (fl.is_f64 && fl.bits == bits) return fl.label;
+        }
+        const std::string lbl = new_label("f64");
+        float_lits_.push_back({lbl, bits, true});
+        return lbl;
+    }
+
+    std::string intern_f32(float v) {
+        uint32_t bits32 = 0;
+        std::memcpy(&bits32, &v, sizeof(bits32));
+        const uint64_t bits = bits32;
+        for (const auto& fl : float_lits_) {
+            if (!fl.is_f64 && fl.bits == bits) return fl.label;
+        }
+        const std::string lbl = new_label("f32");
+        float_lits_.push_back({lbl, bits, false});
+        return lbl;
+    }
+
+    int64_t alloc_stack(int64_t size, int64_t align = 8) {
+        const int64_t a = std::max<int64_t>(8, align);
+        cur_stack_bytes_ = (cur_stack_bytes_ + a - 1) & ~(a - 1);
+        cur_stack_bytes_ += std::max<int64_t>(8, (size + 7) & ~7LL);
+        return cur_stack_bytes_;
+    }
+
+    void register_builtin_sigs() {
+        const auto i32 = F1uxType::make(TypeKind::I32);
+        const auto i64 = F1uxType::make(TypeKind::I64);
+        const auto f32 = F1uxType::make(TypeKind::F32);
+        const auto f64 = F1uxType::make(TypeKind::F64);
+        const auto bl  = F1uxType::make(TypeKind::Bool);
+        const auto st  = F1uxType::make(TypeKind::Str);
+        const auto vd  = F1uxType::make(TypeKind::Void);
+        const auto ptr = F1uxType::make_ptr(vd);
+        const auto v2  = F1uxType::make(TypeKind::Vec2);
+        const auto v3  = F1uxType::make(TypeKind::Vec3);
+        const auto v4  = F1uxType::make(TypeKind::Vec4);
+        const auto tns = F1uxType::make_tensor({});
+
+        auto add = [&](const std::string& name, std::vector<F1uxType> p, F1uxType r) {
+            fn_sigs_[name] = FnSig{name, std::move(p), std::move(r), false};
+        };
+
+        add("f1ux_print_str",        {st},             vd);
+        add("f1ux_println_str",      {st},             vd);
+        add("f1ux_print_cstr",       {ptr},            vd);
+        add("f1ux_print_i64",        {i64},            vd);
+        add("f1ux_print_f64",        {f64},            vd);
+        add("f1ux_print_bool",       {bl},             vd);
+        add("f1ux_print_newline",    {},               vd);
+        add("f1ux_str_from_cstr",    {ptr},            st);
+        add("f1ux_str_concat",       {ptr, st, st},    st);
+        add("f1ux_str_eq",           {st, st},         bl);
+        add("f1ux_file_exists",      {ptr},            bl);
+        add("f1ux_read_entire_file", {ptr, ptr},       st);
+        add("f1ux_write_entire_file",{ptr, ptr, i64},  bl);
+
+        add("f1ux_aligned_alloc",        {i64, i64},      ptr);
+        add("f1ux_aligned_free",         {ptr},           vd);
+        add("f1ux_arena_create",         {i64},           ptr);
+        add("f1ux_arena_alloc_aligned",  {ptr, i64, i64}, ptr);
+        add("f1ux_arena_alloc",          {ptr, i64},      ptr);
+        add("f1ux_arena_reset",          {ptr},           vd);
+        add("f1ux_arena_destroy",        {ptr},           vd);
+
+        add("f1ux_tensor_create",      {i64, ptr},        tns);
+        add("f1ux_tensor_create_1d",   {i64},             tns);
+        add("f1ux_tensor_create_2d",   {i64, i64},        tns);
+        add("f1ux_tensor_create_3d",   {i64, i64, i64},   tns);
+        add("f1ux_tensor_destroy",     {tns},             vd);
+        add("f1ux_zeros_2d",           {i64, i64},        tns);
+        add("f1ux_randn_2d",           {i64, i64},        tns);
+        add("f1ux_tensor_fill_zeros",  {tns},             vd);
+        add("f1ux_tensor_fill_randn",  {tns},             vd);
+        add("f1ux_ml_seed",            {i64},             vd);
+        add("f1ux_matmul",             {tns, tns, tns},   vd);
+        add("f1ux_tensor_add",         {tns, tns, tns},   vd);
+        add("f1ux_relu",               {tns, tns},        vd);
+        add("f1ux_tensor_scale",       {tns, f32, tns},   vd);
+        add("f1ux_softmax",            {tns, tns},        vd);
+        add("f1ux_tensor_dot",         {tns, tns},        f32);
+        add("f1ux_tensor_sum",         {tns},             f32);
+        add("f1ux_tensor_get",         {tns, i64},        f32);
+        add("f1ux_tensor_set",         {tns, i64, f32},   vd);
+        add("f1ux_tensor_get_2d",      {tns, i64, i64},   f32);
+        add("f1ux_tensor_set_2d",      {tns, i64, i64, f32}, vd);
+        add("f1ux_tensor_print",       {tns},             vd);
+
+        add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
+        add("f1ux_gfx_quit",           {},                vd);
+        add("f1ux_begin_frame",        {v4},              vd);
+        add("f1ux_end_frame",          {},                vd);
+        add("f1ux_screen_width",       {},                i32);
+        add("f1ux_screen_height",      {},                i32);
+        add("f1ux_color",              {f32, f32, f32, f32}, v4);
+        add("f1ux_draw_rect",          {f32, f32, f32, f32, v4}, vd);
+        add("f1ux_draw_rect_rounded",  {f32, f32, f32, f32, f32, v4}, vd);
+        add("f1ux_draw_circle",        {f32, f32, f32, v4}, vd);
+        add("f1ux_draw_line",          {f32, f32, f32, f32, f32, v4}, vd);
+        add("f1ux_draw_text",          {ptr, f32, f32, f32, v4}, vd);
+        add("f1ux_draw_text_n",        {ptr, i64, f32, f32, f32, v4}, vd);
+        add("f1ux_measure_text_n",     {ptr, i64, f32},   f32);
+        add("f1ux_draw_text_range",    {ptr, i64, i64, f32, f32, f32, v4}, vd);
+        add("f1ux_draw_number",        {i64, f32, f32, f32, v4}, vd);
+        add("f1ux_input_text",         {},                st);
+        add("f1ux_font_load",          {ptr, i32},        ptr);
+        add("f1ux_font_set",           {ptr},             vd);
+        add("f1ux_font_ready",         {ptr},             bl);
+        add("f1ux_font_space_width",   {f32},             f32);
+        add("f1ux_clipboard_set",      {ptr, i64},        vd);
+        add("f1ux_clipboard_get",      {},                st);
+        add("f1ux_run_command",        {ptr},             i32);
+        add("f1ux_run_command_quiet",  {ptr},             i32);
+        add("f1ux_ui_begin_panel",     {ptr, f32, f32, f32, f32}, vd);
+        add("f1ux_ui_end_panel",       {},                vd);
+        add("f1ux_ui_button",          {ptr},             bl);
+        add("f1ux_ui_slider",          {ptr, ptr, f32, f32}, bl);
+        add("f1ux_ui_text",            {ptr},             vd);
+        add("f1ux_begin_3d",           {ptr},             vd);
+        add("f1ux_end_3d",             {},                vd);
+        add("f1ux_draw_cube",          {v3, v3, v4},      vd);
+        add("f1ux_draw_grid",          {i32, f32, v4},    vd);
+        add("f1ux_load_obj",           {ptr},             ptr);
+        add("f1ux_unload_mesh",        {ptr},             vd);
+        add("f1ux_delta_time",         {},                f32);
+        add("f1ux_elapsed_time",       {},                f64);
+        add("f1ux_fps",                {},                i32);
+        add("f1ux_key_down",           {i32},             bl);
+        add("f1ux_key_pressed",        {i32},             bl);
+        add("f1ux_mouse_pos",          {},                v2);
+        add("f1ux_mouse_delta",        {},                v2);
+        add("f1ux_set_cursor_locked",  {bl},              vd);
+        add("f1ux_window_open",        {ptr, i32, i32},   ptr);
+        add("f1ux_window_is_open",     {ptr},             bl);
+        add("f1ux_window_present",     {ptr},             vd);
+        add("f1ux_window_close",       {ptr},             vd);
+        add("f1ux_begin_frame",        {v4},              vd);
+        add("f1ux_end_frame",          {},                vd);
+        add("f1ux_color_rgb8",         {i32, i32, i32, i32}, v4);
+        add("f1ux_mouse_button_down",  {i32},             bl);
+        add("f1ux_mouse_button_pressed",{i32},            bl);
+        add("f1ux_mouse_wheel",        {},                f32);
+        add("f1ux_matmul_new",         {F1uxType::make_tensor({}), F1uxType::make_tensor({})},
+                                       F1uxType::make_tensor({}));
+        add("pow",                     {f64, f64},        f64);
+        add("sqrt",                    {f64},             f64);
+        add("sin",                     {f64},             f64);
+        add("cos",                     {f64},             f64);
+        add("tan",                     {f64},             f64);
+        add("floor",                   {f64},             f64);
+        add("ceil",                    {f64},             f64);
+        add("fabs",                    {f64},             f64);
+        add("f1ux_arena_create",       {i64},             ptr);
+        add("f1ux_arena_alloc_aligned",{ptr, i64, i64},   ptr);
+        add("f1ux_arena_reset",        {ptr},             vd);
+        add("f1ux_arena_destroy",      {ptr},             vd);
+        add("f1ux_arena_used",         {ptr},             i64);
+        add("syscall",                 {i64, i64, i64, i64, i64, i64, i64}, i64);
+    }
+
+    static bool is_forbidden_kernel_type(const F1uxType& t) {
+        if (t.is_float() || t.kind == TypeKind::Vec2 || t.kind == TypeKind::Vec3 ||
+            t.kind == TypeKind::Vec4 || t.kind == TypeKind::Mat4 || t.kind == TypeKind::Tensor) {
+            return true;
+        }
+        if (t.pointee && is_forbidden_kernel_type(*t.pointee)) return true;
+        if (t.elem_type && is_forbidden_kernel_type(*t.elem_type)) return true;
+        return false;
+    }
+
+    bool validate_kernel_expr(const Expr* e, std::string& err) const {
+        if (!e) return true;
+        if (e->kind == Expr::Kind::FloatLit) {
+            err = "KernelModeError: floating-point literal is forbidden in --kernel-mode at line " +
+                  std::to_string(e->line);
+            return false;
+        }
+        if (e->kind == Expr::Kind::VecCtor || e->kind == Expr::Kind::TensorAlloc) {
+            err = "KernelModeError: SIMD/tensor expression is forbidden in --kernel-mode at line " +
+                  std::to_string(e->line);
+            return false;
+        }
+        if ((e->kind == Expr::Kind::Cast || e->kind == Expr::Kind::SizeOf) &&
+            is_forbidden_kernel_type(e->target_type)) {
+            err = "KernelModeError: floating-point/SIMD type '" + e->target_type.to_string() +
+                  "' is forbidden in --kernel-mode at line " + std::to_string(e->line);
+            return false;
+        }
+        if (!validate_kernel_expr(e->lhs.get(), err) || !validate_kernel_expr(e->rhs.get(), err)) {
+            return false;
+        }
+        for (const auto& a : e->args) {
+            if (!validate_kernel_expr(a.get(), err)) return false;
+        }
+        return true;
+    }
+
+    bool validate_kernel_stmt(const Stmt* s, std::string& err) const {
+        if (!s) return true;
+        if (s->has_explicit_type && is_forbidden_kernel_type(s->var_type)) {
+            err = "KernelModeError: floating-point/SIMD type '" + s->var_type.to_string() +
+                  "' is forbidden in --kernel-mode at line " + std::to_string(s->line);
+            return false;
+        }
+        if (!validate_kernel_expr(s->lhs_expr.get(), err) || !validate_kernel_expr(s->expr.get(), err) ||
+            !validate_kernel_expr(s->range_start.get(), err) || !validate_kernel_expr(s->range_end.get(), err) ||
+            !validate_kernel_expr(s->range_step.get(), err)) {
+            return false;
+        }
+        for (const auto& sub : s->body) {
+            if (!validate_kernel_stmt(sub.get(), err)) return false;
+        }
+        for (const auto& sub : s->else_body) {
+            if (!validate_kernel_stmt(sub.get(), err)) return false;
+        }
+        return true;
+    }
+
+    bool validate_kernel_mode(std::string& err) const {
+        for (const auto& mod_name : mod_.imported_modules) {
+            if (mod_name == "gfx" || mod_name == "audio" || mod_name == "ml") {
+                err = "KernelModeError: userspace runtime module '" + mod_name +
+                      "' cannot be imported in --kernel-mode";
+                return false;
+            }
+        }
+        for (const auto& sd : mod_.structs) {
+            for (const auto& f : sd.fields) {
+                if (is_forbidden_kernel_type(f.type)) {
+                    err = "KernelModeError: struct field '" + sd.name + "." + f.name +
+                          "' uses forbidden float/SIMD type '" + f.type.to_string() + "'";
+                    return false;
+                }
+                if (!validate_kernel_expr(f.default_val.get(), err)) return false;
+            }
+        }
+        for (const auto& c : mod_.constants) {
+            if (c.has_explicit_type && is_forbidden_kernel_type(c.type)) {
+                err = "KernelModeError: global '" + c.name + "' uses forbidden float/SIMD type '" +
+                      c.type.to_string() + "'";
+                return false;
+            }
+            if (!validate_kernel_expr(c.value.get(), err)) return false;
+        }
+        for (const auto& fn : mod_.functions) {
+            if (is_forbidden_kernel_type(fn.return_type)) {
+                err = "KernelModeError: function '" + fn.name + "' returns forbidden float/SIMD type '" +
+                      fn.return_type.to_string() + "'";
+                return false;
+            }
+            for (const auto& p : fn.params) {
+                if (is_forbidden_kernel_type(p.type)) {
+                    err = "KernelModeError: parameter '" + p.name + "' of '" + fn.name +
+                          "' uses forbidden float/SIMD type '" + p.type.to_string() + "'";
+                    return false;
+                }
+                if (!validate_kernel_expr(p.default_val.get(), err)) return false;
+            }
+            for (const auto& st : fn.body) {
+                if (!validate_kernel_stmt(st.get(), err)) return false;
+            }
+        }
+        return true;
+    }
+
+    F1uxType infer_expr_type(Expr& e) {
+        switch (e.kind) {
+            case Expr::Kind::IntLit:
+                e.inferred_type = e.has_suffix ? e.lit_type : F1uxType::make(TypeKind::I64);
+                return e.inferred_type;
+            case Expr::Kind::FloatLit:
+                e.inferred_type = e.has_suffix ? e.lit_type : F1uxType::make(TypeKind::F64);
+                return e.inferred_type;
+            case Expr::Kind::BoolLit:  e.inferred_type = F1uxType::make(TypeKind::Bool); return e.inferred_type;
+            case Expr::Kind::StrLit:   e.inferred_type = F1uxType::make(TypeKind::Str);  return e.inferred_type;
+            case Expr::Kind::TensorAlloc:
+                e.inferred_type = e.target_type;
+                return e.inferred_type;
+            case Expr::Kind::ArrayLit: {
+                for (auto& a : e.args) infer_expr_type(*a);
+                F1uxType elem = e.args.empty() ? F1uxType::make(TypeKind::I64) : e.args[0]->inferred_type;
+                e.inferred_type = F1uxType::make_array(elem, static_cast<int64_t>(e.args.size()));
+                return e.inferred_type;
+            }
+            case Expr::Kind::SizeOf:
+                e.inferred_type = F1uxType::make(TypeKind::I64);
+                return e.inferred_type;
+            case Expr::Kind::SliceExpr: {
+                const F1uxType base = infer_expr_type(*e.lhs);
+                for (auto& a : e.args) infer_expr_type(*a);
+                if (base.kind == TypeKind::Array && base.elem_type) {
+                    e.inferred_type = F1uxType::make_slice(*base.elem_type);
+                } else if (base.kind == TypeKind::Ptr && base.pointee) {
+                    e.inferred_type = F1uxType::make_slice(*base.pointee);
+                } else {
+                    e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::F32));
+                }
+                return e.inferred_type;
+            }
+            case Expr::Kind::MethodCall: {
+                for (auto& a : e.args) infer_expr_type(*a);
+                if (e.lhs->kind == Expr::Kind::Var) {
+                    const std::string& ns = e.lhs->str_val;
+                    if (ns == "math") {
+                        if (e.op == "length" || e.op == "length_sq" || e.op == "dot") {
+                            e.inferred_type = F1uxType::make(TypeKind::F32);
+                        } else if (e.op == "normalize") {
+                            e.inferred_type = !e.args.empty() ? e.args[0]->inferred_type : F1uxType::make(TypeKind::Vec3);
+                        } else if (e.op == "cross") {
+                            e.inferred_type = F1uxType::make(TypeKind::Vec3);
+                        } else if (e.op == "abs" || e.op == "min" || e.op == "max" || e.op == "clamp") {
+                            e.inferred_type = !e.args.empty() ? e.args[0]->inferred_type : F1uxType::make(TypeKind::F64);
+                        } else {
+                            e.inferred_type = F1uxType::make(TypeKind::F64);
+                        }
+                        return e.inferred_type;
+                    }
+                    if (ns == "mem" && e.op == "arena_create") {
+                        e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                        return e.inferred_type;
+                    }
+                    if (ns == "gfx") {
+                        if (e.op == "Window") {
+                            e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                        } else if (e.op == "rgb" || e.op == "rgba" || e.op == "color") {
+                            e.inferred_type = F1uxType::make(TypeKind::Vec4);
+                        } else {
+                            e.inferred_type = F1uxType::make(TypeKind::Void);
+                        }
+                        return e.inferred_type;
+                    }
+                    if (ns == "input") {
+                        if (e.op == "mouse_pos" || e.op == "mouse_delta") {
+                            e.inferred_type = F1uxType::make(TypeKind::Vec2);
+                        } else if (e.op == "mouse_wheel") {
+                            e.inferred_type = F1uxType::make(TypeKind::F32);
+                        } else {
+                            e.inferred_type = F1uxType::make(TypeKind::Bool);
+                        }
+                        return e.inferred_type;
+                    }
+                    if (ns == "ml") {
+                        if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
+                            e.inferred_type = F1uxType::make_tensor({});
+                        } else {
+                            e.inferred_type = F1uxType::make(TypeKind::Void);
+                        }
+                        return e.inferred_type;
+                    }
+                }
+                infer_expr_type(*e.lhs);
+                if (e.op == "alloc") {
+                    e.inferred_type = F1uxType::make_ptr(e.target_type);
+                } else if (e.op == "used") {
+                    e.inferred_type = F1uxType::make(TypeKind::I64);
+                } else if (e.op == "is_open") {
+                    e.inferred_type = F1uxType::make(TypeKind::Bool);
+                } else if (e.op == "width" || e.op == "height" || e.op == "fps") {
+                    e.inferred_type = F1uxType::make(TypeKind::I32);
+                } else if (e.op == "delta_time") {
+                    e.inferred_type = F1uxType::make(TypeKind::F32);
+                } else {
+                    e.inferred_type = F1uxType::make(TypeKind::Void);
+                }
+                return e.inferred_type;
+            }
+            case Expr::Kind::Index: {
+                const F1uxType base = infer_expr_type(*e.lhs);
+                infer_expr_type(*e.rhs);
+                if ((base.kind == TypeKind::Array || base.kind == TypeKind::Slice) && base.elem_type) {
+                    e.inferred_type = *base.elem_type;
+                } else if (base.kind == TypeKind::Ptr && base.pointee) {
+                    e.inferred_type = *base.pointee;
+                } else {
+                    e.inferred_type = F1uxType::make(TypeKind::I64);
+                }
+                return e.inferred_type;
+            }
+            case Expr::Kind::VecCtor:
+                for (auto& a : e.args) infer_expr_type(*a);
+                if (e.op == "vec2") e.inferred_type = F1uxType::make(TypeKind::Vec2);
+                else if (e.op == "vec3") e.inferred_type = F1uxType::make(TypeKind::Vec3);
+                else e.inferred_type = F1uxType::make(TypeKind::Vec4);
+                return e.inferred_type;
+            case Expr::Kind::Var: {
+                auto it = locals_.find(e.str_val);
+                if (it != locals_.end()) {
+                    e.inferred_type = it->second.type;
+                } else if (const_decls_.count(e.str_val) != 0) {
+                    const ConstDecl* c = const_decls_[e.str_val];
+                    if (c->has_explicit_type) {
+                        e.inferred_type = c->type;
+                    } else if (c->value) {
+                        e.inferred_type = infer_expr_type(*c->value);
+                    } else {
+                        e.inferred_type = F1uxType::make(TypeKind::I64);
+                    }
+                } else if (fn_sigs_.count(e.str_val) != 0) {
+                    e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                } else {
+                    e.inferred_type = F1uxType::make(TypeKind::I64);
+                }
+                return e.inferred_type;
+            }
+            case Expr::Kind::Cast:
+                infer_expr_type(*e.lhs);
+                e.inferred_type = e.target_type;
+                return e.inferred_type;
+            case Expr::Kind::Unary: {
+                const F1uxType sub = infer_expr_type(*e.lhs);
+                if (e.op == "!" || e.op == "not") {
+                    e.inferred_type = F1uxType::make(TypeKind::Bool);
+                } else if (e.op == "&") {
+                    e.inferred_type = F1uxType::make_ptr(sub);
+                } else if (e.op == "*") {
+                    e.inferred_type = sub.pointee ? *sub.pointee : F1uxType::make(TypeKind::I64);
+                } else if (!e.op.empty() && e.op[0] == '.') {
+                    if (e.op == ".len") e.inferred_type = F1uxType::make(TypeKind::I64);
+                    else if (e.op == ".data") e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                    else if (e.lhs->kind == Expr::Kind::Var &&
+                             (e.lhs->str_val == "Key" || e.lhs->str_val == "Mouse")) {
+                        e.inferred_type = F1uxType::make(TypeKind::I32);
+                    } else if (e.lhs->kind == Expr::Kind::Unary && e.lhs->op == ".Color" &&
+                               e.lhs->lhs && e.lhs->lhs->kind == Expr::Kind::Var &&
+                               e.lhs->lhs->str_val == "gfx") {
+                        e.inferred_type = F1uxType::make(TypeKind::Vec4);
+                    } else {
+                        const F1uxType st_t = (sub.kind == TypeKind::Ptr && sub.pointee) ? *sub.pointee : sub;
+                        if (st_t.kind == TypeKind::Struct) {
+                            auto sit = struct_decls_.find(st_t.struct_name);
+                            if (sit != struct_decls_.end()) {
+                                const std::string fname = e.op.substr(1);
+                                for (const auto& f : sit->second->fields) {
+                                    if (f.name == fname) {
+                                        e.inferred_type = f.type;
+                                        return e.inferred_type;
+                                    }
+                                }
+                            }
+                        }
+                        e.inferred_type = F1uxType::make(TypeKind::F32);
+                    }
+                } else {
+                    e.inferred_type = sub;
+                }
+                return e.inferred_type;
+            }
+            case Expr::Kind::Binary: {
+                const F1uxType l = infer_expr_type(*e.lhs);
+                const F1uxType r = infer_expr_type(*e.rhs);
+                if (e.op == "@") {
+                    e.inferred_type = F1uxType::make_tensor({});
+                } else if (e.op == "==" || e.op == "!=" || e.op == "<" || e.op == "<=" ||
+                           e.op == ">" || e.op == ">=" || e.op == "and" || e.op == "or") {
+                    e.inferred_type = F1uxType::make(TypeKind::Bool);
+                } else if (l.kind == TypeKind::Vec2 || l.kind == TypeKind::Vec3 || l.kind == TypeKind::Vec4) {
+                    e.inferred_type = l;
+                } else if (r.kind == TypeKind::Vec2 || r.kind == TypeKind::Vec3 || r.kind == TypeKind::Vec4) {
+                    e.inferred_type = r;
+                } else if (l.kind == TypeKind::F64 || r.kind == TypeKind::F64) {
+                    e.inferred_type = F1uxType::make(TypeKind::F64);
+                } else if (l.kind == TypeKind::F32 || r.kind == TypeKind::F32) {
+                    e.inferred_type = F1uxType::make(TypeKind::F32);
+                } else if (l.kind == TypeKind::U64 || r.kind == TypeKind::U64) {
+                    e.inferred_type = F1uxType::make(TypeKind::U64);
+                } else if (l.kind == TypeKind::I64 || r.kind == TypeKind::I64) {
+                    e.inferred_type = F1uxType::make(TypeKind::I64);
+                } else if (l.kind == r.kind) {
+                    e.inferred_type = l;
+                } else if (l.size_bytes() >= r.size_bytes()) {
+                    e.inferred_type = l;
+                } else {
+                    e.inferred_type = r;
+                }
+                return e.inferred_type;
+            }
+            case Expr::Kind::Call: {
+                for (auto& a : e.args) infer_expr_type(*a);
+                if (struct_decls_.count(e.str_val) != 0) {
+                    const StructDecl* sd = struct_decls_[e.str_val];
+                    F1uxType st_t;
+                    st_t.kind         = TypeKind::Struct;
+                    st_t.struct_name  = sd->name;
+                    st_t.struct_size  = sd->size_bytes;
+                    st_t.struct_align = sd->align_bytes;
+                    e.inferred_type   = st_t;
+                } else if (e.str_val == "syscall") {
+                    e.inferred_type = F1uxType::make(TypeKind::I64);
+                } else if (e.str_val == "zeros" || e.str_val == "randn") {
+                    e.inferred_type = F1uxType::make_tensor({});
+                } else if (e.str_val == "abs" || e.str_val == "min" || e.str_val == "max" || e.str_val == "clamp") {
+                    e.inferred_type = !e.args.empty() ? e.args[0]->inferred_type : F1uxType::make(TypeKind::I64);
+                } else if (e.str_val == "sqrt" || e.str_val == "sin" || e.str_val == "cos" ||
+                           e.str_val == "tan" || e.str_val == "floor" || e.str_val == "ceil") {
+                    e.inferred_type = F1uxType::make(TypeKind::F64);
+                } else if (e.str_val == "matmul" || e.str_val == "tensor_add" ||
+                           e.str_val == "relu" || e.str_val == "print" || e.str_val == "print_raw") {
+                    e.inferred_type = F1uxType::make(TypeKind::Void);
+                } else if (e.str_val == "cstr") {
+                    e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                } else if (fn_sigs_.count(e.str_val) != 0) {
+                    e.inferred_type = fn_sigs_[e.str_val].ret;
+                } else {
+                    e.inferred_type = F1uxType::make(TypeKind::I64);
+                }
+                return e.inferred_type;
+            }
+        }
+        return F1uxType::make(TypeKind::I64);
+    }
+
+    bool uses_hidden_sret(const F1uxType& ret) const {
+        if (abi_ != TargetABI::WindowsX64) return false;
+        const int64_t sz = ret.size_bytes();
+        return ret.is_aggregate() && sz != 1 && sz != 2 && sz != 4 && sz != 8;
+    }
+
+    bool win64_pass_by_ref(const F1uxType& t) const {
+        if (abi_ != TargetABI::WindowsX64) return false;
+        const int64_t sz = t.size_bytes();
+        return t.is_aggregate() && sz != 1 && sz != 2 && sz != 4 && sz != 8;
+    }
+
+    bool emit_function(const FnDecl& fn, std::ostringstream& out_code, std::string& out_error) {
+        body_os_.str("");
+        body_os_.clear();
+        locals_.clear();
+        loop_labels_.clear();
+        cur_stack_bytes_    = 0;
+        max_out_stack_args_ = 32;
+        cur_ret_type_       = fn.return_type;
+        cur_epilogue_label_ = new_label("epilogue_" + fn.name);
+
+        has_hidden_sret_  = uses_hidden_sret(fn.return_type);
+        hidden_sret_slot_ = has_hidden_sret_ ? alloc_stack(8, 8) : 0;
+
+        emit_param_prologue(fn);
+
+        for (const auto& st : fn.body) {
+            if (!emit_stmt(*st, out_error)) {
+                return false;
+            }
+        }
+
+        if (fn.name == "main") {
+            body_os_ << "    xor eax, eax\n";
+        }
+        body_os_ << cur_epilogue_label_ << ":\n";
+
+        const int64_t total_frame = ((cur_stack_bytes_ + max_out_stack_args_ + 15) & ~15LL);
+        const std::string sym = fn.is_exported ? fn.name : mangle_sym(fn.name);
+
+        if (!fn.section_name.empty()) {
+            if (abi_ == TargetABI::LinuxSysV) {
+                out_code << "\n    .section " << fn.section_name << ",\"ax\",@progbits\n";
+            } else {
+                out_code << "\n    .section " << fn.section_name << "\n";
+            }
+        } else {
+            out_code << "\n    .text\n";
+        }
+        out_code << "    .globl " << sym << "\n";
+        if (abi_ == TargetABI::LinuxSysV) {
+            out_code << "    .type " << sym << ", @function\n";
+        }
+        out_code << sym << ":\n";
+        out_code << "    push rbp\n";
+        out_code << "    mov rbp, rsp\n";
+        if (total_frame > 0) {
+            out_code << "    sub rsp, " << total_frame << "\n";
+        }
+        out_code << body_os_.str();
+        out_code << "    mov rsp, rbp\n";
+        out_code << "    pop rbp\n";
+        out_code << "    ret\n";
+        return true;
+    }
+
+    void emit_param_prologue(const FnDecl& fn) {
+        static const char* kSysVInt64[]  = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+        static const char* kWin64Int64[] = {"rcx", "rdx", "r8",  "r9"};
+
+        if (abi_ == TargetABI::WindowsX64) {
+            int slot = 0;
+            if (has_hidden_sret_) {
+                body_os_ << "    mov qword ptr [rbp - " << hidden_sret_slot_ << "], rcx\n";
+                ++slot;
+            }
+            for (const auto& p : fn.params) {
+                const int64_t off = alloc_stack(p.type.size_bytes(), p.type.align_bytes());
+                locals_[p.name] = {p.type, off};
+
+                if (slot < 4) {
+                    if (p.type.is_float()) {
+                        const std::string xmm = "xmm" + std::to_string(slot);
+                        if (p.type.kind == TypeKind::F32) {
+                            body_os_ << "    movss dword ptr [rbp - " << off << "], " << xmm << "\n";
+                        } else {
+                            body_os_ << "    movsd qword ptr [rbp - " << off << "], " << xmm << "\n";
+                        }
+                    } else if (win64_pass_by_ref(p.type)) {
+                        copy_mem_from_reg(kWin64Int64[slot], off, p.type.size_bytes());
+                    } else {
+                        body_os_ << "    mov qword ptr [rbp - " << off << "], " << kWin64Int64[slot] << "\n";
+                    }
+                } else {
+                    const int64_t caller_off = 16 + 32 + (slot - 4) * 8;
+                    if (win64_pass_by_ref(p.type)) {
+                        body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                        copy_mem_from_reg("r11", off, p.type.size_bytes());
+                    } else {
+                        body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << off << "], r11\n";
+                    }
+                }
+                ++slot;
+            }
+            return;
+        }
+
+        int int_idx = 0;
+        int xmm_idx = 0;
+        int stk_idx = 0;
+        for (const auto& p : fn.params) {
+            const int64_t off = alloc_stack(p.type.size_bytes(), p.type.align_bytes());
+            locals_[p.name] = {p.type, off};
+
+            if (p.type.is_float()) {
+                if (xmm_idx < 8) {
+                    const std::string xmm = "xmm" + std::to_string(xmm_idx++);
+                    if (p.type.kind == TypeKind::F32) {
+                        body_os_ << "    movss dword ptr [rbp - " << off << "], " << xmm << "\n";
+                    } else {
+                        body_os_ << "    movsd qword ptr [rbp - " << off << "], " << xmm << "\n";
+                    }
+                } else {
+                    const int64_t caller_off = 16 + (stk_idx++) * 8;
+                    body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], r11\n";
+                }
+            } else if (p.type.kind == TypeKind::Str || p.type.kind == TypeKind::Slice) {
+                if (int_idx + 1 < 6) {
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], " << kSysVInt64[int_idx++] << "\n";
+                    body_os_ << "    mov qword ptr [rbp - " << (off - 8) << "], " << kSysVInt64[int_idx++] << "\n";
+                } else {
+                    const int64_t caller_off = 16 + stk_idx * 8;
+                    stk_idx += 2;
+                    body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], r11\n";
+                    body_os_ << "    mov r11, qword ptr [rbp + " << (caller_off + 8) << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << (off - 8) << "], r11\n";
+                }
+            } else if (p.type.kind == TypeKind::Vec2) {
+                if (xmm_idx < 8) {
+                    body_os_ << "    movq qword ptr [rbp - " << off << "], xmm" << xmm_idx++ << "\n";
+                } else {
+                    const int64_t caller_off = 16 + (stk_idx++) * 8;
+                    body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], r11\n";
+                }
+            } else if (p.type.kind == TypeKind::Vec3 || p.type.kind == TypeKind::Vec4) {
+                if (xmm_idx + 1 < 8) {
+                    body_os_ << "    movq qword ptr [rbp - " << off << "], xmm" << xmm_idx++ << "\n";
+                    if (p.type.kind == TypeKind::Vec4) {
+                        body_os_ << "    movq qword ptr [rbp - " << (off - 8) << "], xmm" << xmm_idx++ << "\n";
+                    } else {
+                        body_os_ << "    movss dword ptr [rbp - " << (off - 8) << "], xmm" << xmm_idx++ << "\n";
+                    }
+                } else {
+                    const int64_t caller_off = 16 + stk_idx * 8;
+                    stk_idx += 2;
+                    body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], r11\n";
+                    body_os_ << "    mov r11d, dword ptr [rbp + " << (caller_off + 8) << "]\n";
+                    body_os_ << "    mov dword ptr [rbp - " << (off - 8) << "], r11d\n";
+                }
+            } else {
+                if (int_idx < 6) {
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], " << kSysVInt64[int_idx++] << "\n";
+                } else {
+                    const int64_t caller_off = 16 + (stk_idx++) * 8;
+                    body_os_ << "    mov r11, qword ptr [rbp + " << caller_off << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << off << "], r11\n";
+                }
+            }
+        }
+    }
+
+    void copy_mem_from_reg(const std::string& src_ptr_reg, int64_t dst_rbp_off, int64_t size) {
+        for (int64_t pos = 0; pos < size; ) {
+            const int64_t rem = size - pos;
+            if (rem >= 8) {
+                body_os_ << "    mov r10, qword ptr [" << src_ptr_reg << " + " << pos << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << (dst_rbp_off - pos) << "], r10\n";
+                pos += 8;
+            } else {
+                body_os_ << "    mov r10d, dword ptr [" << src_ptr_reg << " + " << pos << "]\n";
+                body_os_ << "    mov dword ptr [rbp - " << (dst_rbp_off - pos) << "], r10d\n";
+                pos += 4;
+            }
+        }
+    }
+
+    void copy_mem_to_reg_ptr(int64_t src_rbp_off, const std::string& dst_ptr_reg, int64_t size) {
+        for (int64_t pos = 0; pos < size; ) {
+            const int64_t rem = size - pos;
+            if (rem >= 8) {
+                body_os_ << "    mov r10, qword ptr [rbp - " << (src_rbp_off - pos) << "]\n";
+                body_os_ << "    mov qword ptr [" << dst_ptr_reg << " + " << pos << "], r10\n";
+                pos += 8;
+            } else {
+                body_os_ << "    mov r10d, dword ptr [rbp - " << (src_rbp_off - pos) << "]\n";
+                body_os_ << "    mov dword ptr [" << dst_ptr_reg << " + " << pos << "], r10d\n";
+                pos += 4;
+            }
+        }
+    }
+
+    bool emit_stmt(Stmt& st, std::string& err) {
+        switch (st.kind) {
+            case Stmt::Kind::Block:
+                for (auto& s : st.body) {
+                    if (!emit_stmt(*s, err)) return false;
+                }
+                return true;
+
+            case Stmt::Kind::Pass:
+                return true;
+
+            case Stmt::Kind::VarDecl: {
+                F1uxType vt = st.var_type;
+                if (st.expr) {
+                    const F1uxType et = infer_expr_type(*st.expr);
+                    if (!st.has_explicit_type) {
+                        vt = et;
+                    }
+                }
+                const int64_t off = alloc_stack(vt.size_bytes(), vt.align_bytes());
+                locals_[st.var_name] = {vt, off};
+                if (st.expr) {
+                    return emit_store_expr_to_slot(*st.expr, vt, off, err);
+                }
+                for (int64_t pos = 0; pos < vt.size_bytes(); pos += 8) {
+                    body_os_ << "    mov qword ptr [rbp - " << (off - pos) << "], 0\n";
+                }
+                return true;
+            }
+
+            case Stmt::Kind::Assign: {
+                if (st.lhs_expr) {
+                    const F1uxType lt = infer_expr_type(*st.lhs_expr);
+                    const F1uxType rt = infer_expr_type(*st.expr);
+                    const int64_t addr_slot = alloc_stack(8, 8);
+                    if (!emit_lvalue_addr(*st.lhs_expr, err)) return false;
+                    body_os_ << "    mov qword ptr [rbp - " << addr_slot << "], rax\n";
+                    if (st.assign_op.empty()) {
+                        if (lt.is_aggregate()) {
+                            const int64_t tmp = alloc_stack(lt.size_bytes(), lt.align_bytes());
+                            if (!emit_store_expr_to_slot(*st.expr, lt, tmp, err)) return false;
+                            body_os_ << "    mov rcx, qword ptr [rbp - " << addr_slot << "]\n";
+                            copy_mem_to_reg_ptr(tmp, "rcx", lt.size_bytes());
+                        } else {
+                            if (!emit_expr(*st.expr, 0, err)) return false;
+                            emit_convert_scalar(rt, lt);
+                            body_os_ << "    mov rcx, qword ptr [rbp - " << addr_slot << "]\n";
+                            emit_store_to_addr_rcx(lt);
+                        }
+                    } else {
+                        Expr cur_val;
+                        cur_val.kind = Expr::Kind::IntLit;
+                        cur_val.inferred_type = lt;
+                        if (!emit_lvalue_addr(*st.lhs_expr, err)) return false;
+                        emit_load_from_addr_rax(lt, 0);
+                        const int64_t lhs_slot = alloc_stack(8, 8);
+                        if (lt.kind == TypeKind::F32)      body_os_ << "    movss dword ptr [rbp - " << lhs_slot << "], xmm0\n";
+                        else if (lt.kind == TypeKind::F64) body_os_ << "    movsd qword ptr [rbp - " << lhs_slot << "], xmm0\n";
+                        else                               body_os_ << "    mov qword ptr [rbp - " << lhs_slot << "], rax\n";
+                        if (!emit_expr(*st.expr, 0, err)) return false;
+                        emit_convert_scalar(rt, lt);
+                        if (lt.kind == TypeKind::F32) {
+                            body_os_ << "    movss xmm1, xmm0\n";
+                            body_os_ << "    movss xmm0, dword ptr [rbp - " << lhs_slot << "]\n";
+                            if (st.assign_op == "+")      body_os_ << "    addss xmm0, xmm1\n";
+                            else if (st.assign_op == "-") body_os_ << "    subss xmm0, xmm1\n";
+                            else if (st.assign_op == "*") body_os_ << "    mulss xmm0, xmm1\n";
+                            else if (st.assign_op == "/") body_os_ << "    divss xmm0, xmm1\n";
+                        } else if (lt.kind == TypeKind::F64) {
+                            body_os_ << "    movsd xmm1, xmm0\n";
+                            body_os_ << "    movsd xmm0, qword ptr [rbp - " << lhs_slot << "]\n";
+                            if (st.assign_op == "+")      body_os_ << "    addsd xmm0, xmm1\n";
+                            else if (st.assign_op == "-") body_os_ << "    subsd xmm0, xmm1\n";
+                            else if (st.assign_op == "*") body_os_ << "    mulsd xmm0, xmm1\n";
+                            else if (st.assign_op == "/") body_os_ << "    divsd xmm0, xmm1\n";
+                        } else {
+                            body_os_ << "    mov rcx, rax\n";
+                            body_os_ << "    mov rax, qword ptr [rbp - " << lhs_slot << "]\n";
+                            if (st.assign_op == "+")      body_os_ << "    add rax, rcx\n";
+                            else if (st.assign_op == "-") body_os_ << "    sub rax, rcx\n";
+                            else if (st.assign_op == "*") body_os_ << "    imul rax, rcx\n";
+                            else if (st.assign_op == "/") { body_os_ << "    cqo\n    idiv rcx\n"; }
+                            else if (st.assign_op == "%") { body_os_ << "    cqo\n    idiv rcx\n    mov rax, rdx\n"; }
+                        }
+                        body_os_ << "    mov rcx, qword ptr [rbp - " << addr_slot << "]\n";
+                        emit_store_to_addr_rcx(lt);
+                    }
+                    return true;
+                }
+                auto it = locals_.find(st.var_name);
+                if (it == locals_.end()) {
+                    err = "Assignment to undeclared variable '" + st.var_name +
+                          "' at line " + std::to_string(st.line);
+                    return false;
+                }
+                infer_expr_type(*st.expr);
+                return emit_store_expr_to_slot(*st.expr, it->second.type, it->second.rbp_offset, err);
+            }
+
+            case Stmt::Kind::ExprStmt: {
+                infer_expr_type(*st.expr);
+                return emit_expr(*st.expr, 0, err);
+            }
+
+            case Stmt::Kind::If: {
+                const std::string else_lbl = new_label("else");
+                const std::string end_lbl  = new_label("endif");
+                infer_expr_type(*st.expr);
+                if (!emit_expr(*st.expr, 0, err)) return false;
+                body_os_ << "    test al, al\n";
+                body_os_ << "    jz " << (st.else_body.empty() ? end_lbl : else_lbl) << "\n";
+                for (auto& s : st.body) {
+                    if (!emit_stmt(*s, err)) return false;
+                }
+                if (!st.else_body.empty()) {
+                    body_os_ << "    jmp " << end_lbl << "\n";
+                    body_os_ << else_lbl << ":\n";
+                    for (auto& s : st.else_body) {
+                        if (!emit_stmt(*s, err)) return false;
+                    }
+                }
+                body_os_ << end_lbl << ":\n";
+                return true;
+            }
+
+            case Stmt::Kind::While: {
+                const std::string cond_lbl = new_label("while_cond");
+                const std::string end_lbl  = new_label("while_end");
+                loop_labels_.push_back({cond_lbl, end_lbl});
+
+                body_os_ << cond_lbl << ":\n";
+                infer_expr_type(*st.expr);
+                if (!emit_expr(*st.expr, 0, err)) return false;
+                body_os_ << "    test al, al\n";
+                body_os_ << "    jz " << end_lbl << "\n";
+                for (auto& s : st.body) {
+                    if (!emit_stmt(*s, err)) return false;
+                }
+                body_os_ << "    jmp " << cond_lbl << "\n";
+                body_os_ << end_lbl << ":\n";
+
+                loop_labels_.pop_back();
+                return true;
+            }
+
+            case Stmt::Kind::ForRange: {
+                const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+                const int64_t var_off  = alloc_stack(8, 8);
+                const int64_t end_off  = alloc_stack(8, 8);
+                const int64_t step_off = alloc_stack(8, 8);
+                locals_[st.var_name] = {i64_t, var_off};
+
+                infer_expr_type(*st.range_start);
+                if (!emit_store_expr_to_slot(*st.range_start, i64_t, var_off, err)) return false;
+                infer_expr_type(*st.range_end);
+                if (!emit_store_expr_to_slot(*st.range_end, i64_t, end_off, err)) return false;
+                if (st.range_step) {
+                    infer_expr_type(*st.range_step);
+                    if (!emit_store_expr_to_slot(*st.range_step, i64_t, step_off, err)) return false;
+                } else {
+                    body_os_ << "    mov qword ptr [rbp - " << step_off << "], 1\n";
+                }
+
+                const std::string cond_lbl = new_label("for_cond");
+                const std::string neg_lbl  = new_label("for_neg");
+                const std::string body_lbl = new_label("for_body");
+                const std::string step_lbl = new_label("for_step");
+                const std::string end_lbl  = new_label("for_end");
+                loop_labels_.push_back({step_lbl, end_lbl});
+
+                body_os_ << cond_lbl << ":\n";
+                body_os_ << "    mov rax, qword ptr [rbp - " << var_off << "]\n";
+                body_os_ << "    mov rcx, qword ptr [rbp - " << end_off << "]\n";
+                body_os_ << "    mov rdx, qword ptr [rbp - " << step_off << "]\n";
+                body_os_ << "    test rdx, rdx\n";
+                body_os_ << "    js " << neg_lbl << "\n";
+                body_os_ << "    cmp rax, rcx\n";
+                body_os_ << (st.range_inclusive ? "    jg " : "    jge ") << end_lbl << "\n";
+                body_os_ << "    jmp " << body_lbl << "\n";
+                body_os_ << neg_lbl << ":\n";
+                body_os_ << "    cmp rax, rcx\n";
+                body_os_ << (st.range_inclusive ? "    jl " : "    jle ") << end_lbl << "\n";
+                body_os_ << body_lbl << ":\n";
+                for (auto& s : st.body) {
+                    if (!emit_stmt(*s, err)) return false;
+                }
+                body_os_ << step_lbl << ":\n";
+                body_os_ << "    mov rdx, qword ptr [rbp - " << step_off << "]\n";
+                body_os_ << "    add qword ptr [rbp - " << var_off << "], rdx\n";
+                body_os_ << "    jmp " << cond_lbl << "\n";
+                body_os_ << end_lbl << ":\n";
+
+                loop_labels_.pop_back();
+                return true;
+            }
+
+            case Stmt::Kind::Break:
+                if (loop_labels_.empty()) {
+                    err = "'break' outside loop at line " + std::to_string(st.line);
+                    return false;
+                }
+                body_os_ << "    jmp " << loop_labels_.back().second << "\n";
+                return true;
+
+            case Stmt::Kind::Continue:
+                if (loop_labels_.empty()) {
+                    err = "'continue' outside loop at line " + std::to_string(st.line);
+                    return false;
+                }
+                body_os_ << "    jmp " << loop_labels_.back().first << "\n";
+                return true;
+
+            case Stmt::Kind::Return:
+                if (st.expr) {
+                    const F1uxType et = infer_expr_type(*st.expr);
+                    if (cur_ret_type_.is_aggregate()) {
+                        const int64_t tmp = alloc_stack(cur_ret_type_.size_bytes(), cur_ret_type_.align_bytes());
+                        if (!emit_store_expr_to_slot(*st.expr, cur_ret_type_, tmp, err)) return false;
+                        if (has_hidden_sret_) {
+                            body_os_ << "    mov r11, qword ptr [rbp - " << hidden_sret_slot_ << "]\n";
+                            copy_mem_to_reg_ptr(tmp, "r11", cur_ret_type_.size_bytes());
+                            body_os_ << "    mov rax, r11\n";
+                        } else if (cur_ret_type_.kind == TypeKind::Str || cur_ret_type_.kind == TypeKind::Slice) {
+                            body_os_ << "    mov rax, qword ptr [rbp - " << tmp << "]\n";
+                            body_os_ << "    mov rdx, qword ptr [rbp - " << (tmp - 8) << "]\n";
+                        } else if (cur_ret_type_.kind == TypeKind::Vec2) {
+                            if (abi_ == TargetABI::WindowsX64) {
+                                body_os_ << "    mov rax, qword ptr [rbp - " << tmp << "]\n";
+                            } else {
+                                body_os_ << "    movq xmm0, qword ptr [rbp - " << tmp << "]\n";
+                            }
+                        } else if (cur_ret_type_.kind == TypeKind::Vec3 || cur_ret_type_.kind == TypeKind::Vec4) {
+                            body_os_ << "    movq xmm0, qword ptr [rbp - " << tmp << "]\n";
+                            body_os_ << "    movq xmm1, qword ptr [rbp - " << (tmp - 8) << "]\n";
+                        }
+                    } else {
+                        if (!emit_expr(*st.expr, 0, err)) return false;
+                        emit_convert_scalar(et, cur_ret_type_);
+                    }
+                }
+                body_os_ << "    jmp " << cur_epilogue_label_ << "\n";
+                return true;
+        }
+        return false;
+    }
+
+    void emit_convert_scalar(const F1uxType& from, const F1uxType& to) {
+        if (from.kind == to.kind) return;
+        if (to.kind == TypeKind::F64) {
+            if (from.kind == TypeKind::F32) {
+                body_os_ << "    cvtss2sd xmm0, xmm0\n";
+            } else if (from.is_integer()) {
+                if (from.kind == TypeKind::I8)       body_os_ << "    movsx rax, al\n";
+                else if (from.kind == TypeKind::I16) body_os_ << "    movsx rax, ax\n";
+                else if (from.kind == TypeKind::I32) body_os_ << "    movsxd rax, eax\n";
+                else if (from.kind == TypeKind::U8)  body_os_ << "    movzx eax, al\n";
+                else if (from.kind == TypeKind::U16) body_os_ << "    movzx eax, ax\n";
+                else if (from.kind == TypeKind::U32) body_os_ << "    mov eax, eax\n";
+                body_os_ << "    cvtsi2sd xmm0, rax\n";
+            }
+        } else if (to.kind == TypeKind::F32) {
+            if (from.kind == TypeKind::F64) {
+                body_os_ << "    cvtsd2ss xmm0, xmm0\n";
+            } else if (from.is_integer()) {
+                if (from.kind == TypeKind::I8)       body_os_ << "    movsx rax, al\n";
+                else if (from.kind == TypeKind::I16) body_os_ << "    movsx rax, ax\n";
+                else if (from.kind == TypeKind::I32) body_os_ << "    movsxd rax, eax\n";
+                else if (from.kind == TypeKind::U8)  body_os_ << "    movzx eax, al\n";
+                else if (from.kind == TypeKind::U16) body_os_ << "    movzx eax, ax\n";
+                else if (from.kind == TypeKind::U32) body_os_ << "    mov eax, eax\n";
+                body_os_ << "    cvtsi2ss xmm0, rax\n";
+            }
+        } else if (to.is_integer()) {
+            if (from.kind == TypeKind::F64) {
+                body_os_ << "    cvttsd2si rax, xmm0\n";
+            } else if (from.kind == TypeKind::F32) {
+                body_os_ << "    cvttss2si rax, xmm0\n";
+            } else if (from.kind == TypeKind::I8 && to.size_bytes() > 1) {
+                body_os_ << "    movsx rax, al\n";
+            } else if (from.kind == TypeKind::I16 && to.size_bytes() > 2) {
+                body_os_ << "    movsx rax, ax\n";
+            } else if (from.kind == TypeKind::I32 && to.size_bytes() > 4) {
+                body_os_ << "    movsxd rax, eax\n";
+            } else if (from.kind == TypeKind::U8) {
+                body_os_ << "    movzx eax, al\n";
+            } else if (from.kind == TypeKind::U16) {
+                body_os_ << "    movzx eax, ax\n";
+            } else if (from.kind == TypeKind::U32) {
+                body_os_ << "    mov eax, eax\n";
+            }
+            if (to.kind == TypeKind::Bool) {
+                body_os_ << "    test rax, rax\n";
+                body_os_ << "    setne al\n";
+                body_os_ << "    movzx eax, al\n";
+            } else if (to.kind == TypeKind::U8) {
+                body_os_ << "    movzx eax, al\n";
+            } else if (to.kind == TypeKind::U16) {
+                body_os_ << "    movzx eax, ax\n";
+            } else if (to.kind == TypeKind::U32) {
+                body_os_ << "    mov eax, eax\n";
+            } else if (to.kind == TypeKind::I8) {
+                body_os_ << "    movsx rax, al\n";
+            } else if (to.kind == TypeKind::I16) {
+                body_os_ << "    movsx rax, ax\n";
+            }
+        }
+    }
+
+    bool emit_store_expr_to_slot(Expr& e, const F1uxType& dst_type, int64_t rbp_off, std::string& err) {
+        if (dst_type.kind == TypeKind::Ptr && e.inferred_type.kind == TypeKind::Str) {
+            const int64_t str_slot = alloc_stack(16, 8);
+            if (!emit_expr(e, str_slot, err)) return false;
+            body_os_ << "    mov rax, qword ptr [rbp - " << str_slot << "]\n";
+            body_os_ << "    mov qword ptr [rbp - " << rbp_off << "], rax\n";
+            return true;
+        }
+        if (dst_type.is_aggregate()) {
+            return emit_expr(e, rbp_off, err);
+        }
+        if (!emit_expr(e, 0, err)) return false;
+        emit_convert_scalar(e.inferred_type, dst_type);
+        if (dst_type.kind == TypeKind::F32) {
+            body_os_ << "    movss dword ptr [rbp - " << rbp_off << "], xmm0\n";
+        } else if (dst_type.kind == TypeKind::F64) {
+            body_os_ << "    movsd qword ptr [rbp - " << rbp_off << "], xmm0\n";
+        } else if (dst_type.kind == TypeKind::I8 || dst_type.kind == TypeKind::U8 || dst_type.kind == TypeKind::Bool) {
+            body_os_ << "    mov byte ptr [rbp - " << rbp_off << "], al\n";
+        } else if (dst_type.kind == TypeKind::I16 || dst_type.kind == TypeKind::U16) {
+            body_os_ << "    mov word ptr [rbp - " << rbp_off << "], ax\n";
+        } else if (dst_type.kind == TypeKind::I32 || dst_type.kind == TypeKind::U32) {
+            body_os_ << "    mov dword ptr [rbp - " << rbp_off << "], eax\n";
+        } else {
+            body_os_ << "    mov qword ptr [rbp - " << rbp_off << "], rax\n";
+        }
+        return true;
+    }
+
+    bool emit_expr(Expr& e, int64_t agg_dest_off, std::string& err) {
+        switch (e.kind) {
+            case Expr::Kind::IntLit:
+                body_os_ << "    mov rax, " << e.int_val << "\n";
+                return true;
+
+            case Expr::Kind::FloatLit: {
+                if (e.has_suffix && e.lit_type.kind == TypeKind::F32) {
+                    const std::string lbl = intern_f32(static_cast<float>(e.float_val));
+                    body_os_ << "    movss xmm0, dword ptr [rip + " << lbl << "]\n";
+                } else {
+                    const std::string lbl = intern_f64(e.float_val);
+                    body_os_ << "    movsd xmm0, qword ptr [rip + " << lbl << "]\n";
+                }
+                return true;
+            }
+
+            case Expr::Kind::BoolLit:
+                body_os_ << "    mov eax, " << (e.bool_val ? 1 : 0) << "\n";
+                return true;
+
+            case Expr::Kind::StrLit: {
+                const std::string lbl = intern_string(e.str_val);
+                const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                body_os_ << "    lea rax, [rip + " << lbl << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << dst << "], rax\n";
+                body_os_ << "    mov qword ptr [rbp - " << (dst - 8) << "], " << e.str_val.size() << "\n";
+                return true;
+            }
+
+            case Expr::Kind::Var: {
+                auto it = locals_.find(e.str_val);
+                if (it == locals_.end()) {
+                    auto cit = const_decls_.find(e.str_val);
+                    if (cit != const_decls_.end() && cit->second->value) {
+                        if (cit->second->is_mutable) {
+                            const std::string sym = cit->second->is_exported ? cit->second->name : mangle_sym(cit->second->name);
+                            body_os_ << "    mov rax, qword ptr [rip + " << sym << "]\n";
+                            return true;
+                        }
+                        infer_expr_type(*cit->second->value);
+                        if (!emit_expr(*cit->second->value, agg_dest_off, err)) return false;
+                        if (cit->second->has_explicit_type) {
+                            emit_convert_scalar(cit->second->value->inferred_type, cit->second->type);
+                        }
+                        return true;
+                    }
+                    if (fn_sigs_.count(e.str_val) != 0) {
+                        body_os_ << "    lea rax, [rip + " << mangle_sym(e.str_val) << "]\n";
+                        return true;
+                    }
+                    err = "Undeclared identifier '" + e.str_val + "' at line " + std::to_string(e.line);
+                    return false;
+                }
+                const LocalVar& v = it->second;
+                if (v.type.is_aggregate()) {
+                    if (agg_dest_off != 0 && agg_dest_off != v.rbp_offset) {
+                        for (int64_t pos = 0; pos < v.type.size_bytes(); ) {
+                            if (v.type.size_bytes() - pos >= 8) {
+                                body_os_ << "    mov rax, qword ptr [rbp - " << (v.rbp_offset - pos) << "]\n";
+                                body_os_ << "    mov qword ptr [rbp - " << (agg_dest_off - pos) << "], rax\n";
+                                pos += 8;
+                            } else {
+                                body_os_ << "    mov eax, dword ptr [rbp - " << (v.rbp_offset - pos) << "]\n";
+                                body_os_ << "    mov dword ptr [rbp - " << (agg_dest_off - pos) << "], eax\n";
+                                pos += 4;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                if (v.type.kind == TypeKind::F32) {
+                    body_os_ << "    movss xmm0, dword ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::F64) {
+                    body_os_ << "    movsd xmm0, qword ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::I8) {
+                    body_os_ << "    movsx rax, byte ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::I16) {
+                    body_os_ << "    movsx rax, word ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::I32) {
+                    body_os_ << "    movsxd rax, dword ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::U8 || v.type.kind == TypeKind::Bool) {
+                    body_os_ << "    movzx eax, byte ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::U16) {
+                    body_os_ << "    movzx eax, word ptr [rbp - " << v.rbp_offset << "]\n";
+                } else if (v.type.kind == TypeKind::U32) {
+                    body_os_ << "    mov eax, dword ptr [rbp - " << v.rbp_offset << "]\n";
+                } else {
+                    body_os_ << "    mov rax, qword ptr [rbp - " << v.rbp_offset << "]\n";
+                }
+                return true;
+            }
+
+            case Expr::Kind::Cast: {
+                if (!emit_expr(*e.lhs, agg_dest_off, err)) return false;
+                emit_convert_scalar(e.lhs->inferred_type, e.target_type);
+                return true;
+            }
+
+            case Expr::Kind::VecCtor: {
+                const int ncomp   = static_cast<int>(e.inferred_type.size_bytes() / 4);
+                const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(e.inferred_type.size_bytes(), 4);
+                const int count   = static_cast<int>(e.args.size());
+                if (count == 1 && !e.args[0]->inferred_type.is_aggregate()) {
+                    if (!emit_expr(*e.args[0], 0, err)) return false;
+                    emit_convert_scalar(e.args[0]->inferred_type, F1uxType::make(TypeKind::F32));
+                    for (int i = 0; i < ncomp; ++i) {
+                        body_os_ << "    movss dword ptr [rbp - " << (dst - i * 4) << "], xmm0\n";
+                    }
+                } else if (count == 2 && e.args[0]->inferred_type.is_aggregate()) {
+                    const int64_t sub_sz = e.args[0]->inferred_type.size_bytes();
+                    if (!emit_store_expr_to_slot(*e.args[0], e.args[0]->inferred_type, dst, err)) return false;
+                    if (!emit_expr(*e.args[1], 0, err)) return false;
+                    emit_convert_scalar(e.args[1]->inferred_type, F1uxType::make(TypeKind::F32));
+                    body_os_ << "    movss dword ptr [rbp - " << (dst - sub_sz) << "], xmm0\n";
+                } else {
+                    for (int i = 0; i < count && i < 4; ++i) {
+                        if (!emit_expr(*e.args[i], 0, err)) return false;
+                        emit_convert_scalar(e.args[i]->inferred_type, F1uxType::make(TypeKind::F32));
+                        body_os_ << "    movss dword ptr [rbp - " << (dst - i * 4) << "], xmm0\n";
+                    }
+                    for (int i = count; i < ncomp; ++i) {
+                        body_os_ << "    mov dword ptr [rbp - " << (dst - i * 4) << "], 0\n";
+                    }
+                }
+                return true;
+            }
+
+            case Expr::Kind::SizeOf:
+                body_os_ << "    mov rax, " << e.target_type.size_bytes() << "\n";
+                return true;
+
+            case Expr::Kind::SliceExpr: {
+                const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                const F1uxType base_t = e.lhs->inferred_type;
+                const F1uxType elem_t = e.inferred_type.elem_type ? *e.inferred_type.elem_type : F1uxType::make(TypeKind::F32);
+                const int64_t esz = elem_t.size_bytes();
+                const int64_t base_slot = alloc_stack(8, 8);
+                if (base_t.kind == TypeKind::Ptr) {
+                    if (!emit_expr(*e.lhs, 0, err)) return false;
+                } else if (base_t.kind == TypeKind::Slice) {
+                    if (!emit_lvalue_addr(*e.lhs, err)) return false;
+                    body_os_ << "    mov rax, qword ptr [rax]\n";
+                } else {
+                    if (!emit_lvalue_addr(*e.lhs, err)) return false;
+                }
+                body_os_ << "    mov qword ptr [rbp - " << base_slot << "], rax\n";
+                const int64_t start_slot = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.args[0], F1uxType::make(TypeKind::I64), start_slot, err)) return false;
+                if (!emit_expr(*e.args[1], 0, err)) return false;
+                emit_convert_scalar(e.args[1]->inferred_type, F1uxType::make(TypeKind::I64));
+                body_os_ << "    mov rcx, qword ptr [rbp - " << start_slot << "]\n";
+                body_os_ << "    sub rax, rcx\n";
+                body_os_ << "    mov qword ptr [rbp - " << (dst - 8) << "], rax\n";
+                body_os_ << "    imul rcx, " << esz << "\n";
+                body_os_ << "    add rcx, qword ptr [rbp - " << base_slot << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << dst << "], rcx\n";
+                return true;
+            }
+
+            case Expr::Kind::MethodCall:
+                return emit_method_call(e, agg_dest_off, err);
+
+            case Expr::Kind::TensorAlloc: {
+                const auto& dims = e.target_type.tensor_dims;
+                if (dims.empty()) {
+                    err = "tensor[...] requires at least 1 dimension";
+                    return false;
+                }
+                const int64_t shape_off = alloc_stack(static_cast<int64_t>(dims.size()) * 8, 8);
+                for (size_t i = 0; i < dims.size(); ++i) {
+                    body_os_ << "    mov rax, " << dims[i] << "\n";
+                    body_os_ << "    mov qword ptr [rbp - " << (shape_off - static_cast<int64_t>(i) * 8) << "], rax\n";
+                }
+                std::vector<std::pair<F1uxType, int64_t>> call_args;
+                const int64_t ndim_off = alloc_stack(8, 8);
+                const int64_t ptr_off  = alloc_stack(8, 8);
+                body_os_ << "    mov qword ptr [rbp - " << ndim_off << "], " << dims.size() << "\n";
+                body_os_ << "    lea rax, [rbp - " << shape_off << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << ptr_off << "], rax\n";
+                call_args.push_back({F1uxType::make(TypeKind::I64), ndim_off});
+                call_args.push_back({F1uxType::make_ptr(F1uxType::make(TypeKind::Void)), ptr_off});
+                emit_abi_call("f1ux_tensor_create", call_args, false, F1uxType::make_tensor(dims), 0);
+                return true;
+            }
+
+            case Expr::Kind::ArrayLit: {
+                const F1uxType arr_t = e.inferred_type;
+                const int64_t dst = (agg_dest_off != 0) ? agg_dest_off
+                    : alloc_stack(std::max<int64_t>(8, arr_t.size_bytes()), arr_t.align_bytes());
+                const F1uxType elem_t = arr_t.elem_type ? *arr_t.elem_type : F1uxType::make(TypeKind::I64);
+                const int64_t esz = elem_t.size_bytes();
+                for (size_t i = 0; i < e.args.size(); ++i) {
+                    if (!emit_store_expr_to_slot(*e.args[i], elem_t, dst - static_cast<int64_t>(i) * esz, err)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            case Expr::Kind::Index: {
+                if (!emit_lvalue_addr(e, err)) return false;
+                emit_load_from_addr_rax(e.inferred_type, agg_dest_off);
+                return true;
+            }
+
+            case Expr::Kind::Unary:
+                return emit_unary(e, agg_dest_off, err);
+
+            case Expr::Kind::Binary:
+                return emit_binary(e, agg_dest_off, err);
+
+            case Expr::Kind::Call:
+                return emit_call(e, agg_dest_off, err);
+        }
+        return false;
+    }
+
+    bool emit_lvalue_addr(Expr& e, std::string& err) {
+        if (e.kind == Expr::Kind::Var) {
+            auto it = locals_.find(e.str_val);
+            if (it == locals_.end()) {
+                err = "Unknown variable '" + e.str_val + "' at line " + std::to_string(e.line);
+                return false;
+            }
+            body_os_ << "    lea rax, [rbp - " << it->second.rbp_offset << "]\n";
+            return true;
+        }
+        if (e.kind == Expr::Kind::Index) {
+            const F1uxType base_t = e.lhs->inferred_type;
+            const int64_t base_slot = alloc_stack(8, 8);
+            if (base_t.kind == TypeKind::Ptr) {
+                if (!emit_expr(*e.lhs, 0, err)) return false;
+            } else if (base_t.kind == TypeKind::Slice) {
+                if (!emit_lvalue_addr(*e.lhs, err)) return false;
+                body_os_ << "    mov rax, qword ptr [rax]\n";
+            } else {
+                if (!emit_lvalue_addr(*e.lhs, err)) return false;
+            }
+            body_os_ << "    mov qword ptr [rbp - " << base_slot << "], rax\n";
+            if (!emit_expr(*e.rhs, 0, err)) return false;
+            emit_convert_scalar(e.rhs->inferred_type, F1uxType::make(TypeKind::I64));
+            const int64_t esz = e.inferred_type.size_bytes();
+            body_os_ << "    imul rax, " << esz << "\n";
+            body_os_ << "    add rax, qword ptr [rbp - " << base_slot << "]\n";
+            return true;
+        }
+        if (e.kind == Expr::Kind::Unary && !e.op.empty() && e.op[0] == '.') {
+            const F1uxType sub_t = e.lhs->inferred_type;
+            if (sub_t.kind == TypeKind::Ptr) {
+                if (!emit_expr(*e.lhs, 0, err)) return false;
+            } else {
+                if (!emit_lvalue_addr(*e.lhs, err)) return false;
+            }
+            const F1uxType st_t = (sub_t.kind == TypeKind::Ptr && sub_t.pointee) ? *sub_t.pointee : sub_t;
+            const std::string fname = e.op.substr(1);
+            if (st_t.kind == TypeKind::Struct) {
+                auto sit = struct_decls_.find(st_t.struct_name);
+                if (sit != struct_decls_.end()) {
+                    for (const auto& f : sit->second->fields) {
+                        if (f.name == fname) {
+                            if (f.offset != 0) body_os_ << "    add rax, " << f.offset << "\n";
+                            return true;
+                        }
+                    }
+                }
+            } else if (st_t.kind == TypeKind::Vec2 || st_t.kind == TypeKind::Vec3 || st_t.kind == TypeKind::Vec4) {
+                int64_t foff = 0;
+                if (fname == "y" || fname == "g") foff = 4;
+                else if (fname == "z" || fname == "b") foff = 8;
+                else if (fname == "w" || fname == "a") foff = 12;
+                if (foff != 0) body_os_ << "    add rax, " << foff << "\n";
+                return true;
+            }
+            err = "Unknown field '" + fname + "' at line " + std::to_string(e.line);
+            return false;
+        }
+        err = "Expression is not an assignable lvalue at line " + std::to_string(e.line);
+        return false;
+    }
+
+    void emit_load_from_addr_rax(const F1uxType& t, int64_t agg_dest_off) {
+        if (t.is_aggregate()) {
+            if (agg_dest_off != 0) {
+                for (int64_t pos = 0; pos < t.size_bytes(); ) {
+                    if (t.size_bytes() - pos >= 8) {
+                        body_os_ << "    mov rcx, qword ptr [rax + " << pos << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << (agg_dest_off - pos) << "], rcx\n";
+                        pos += 8;
+                    } else if (t.size_bytes() - pos >= 4) {
+                        body_os_ << "    mov ecx, dword ptr [rax + " << pos << "]\n";
+                        body_os_ << "    mov dword ptr [rbp - " << (agg_dest_off - pos) << "], ecx\n";
+                        pos += 4;
+                    } else {
+                        body_os_ << "    mov cl, byte ptr [rax + " << pos << "]\n";
+                        body_os_ << "    mov byte ptr [rbp - " << (agg_dest_off - pos) << "], cl\n";
+                        pos += 1;
+                    }
+                }
+            }
+            return;
+        }
+        if (t.kind == TypeKind::F32)      body_os_ << "    movss xmm0, dword ptr [rax]\n";
+        else if (t.kind == TypeKind::F64) body_os_ << "    movsd xmm0, qword ptr [rax]\n";
+        else if (t.kind == TypeKind::I8)  body_os_ << "    movsx rax, byte ptr [rax]\n";
+        else if (t.kind == TypeKind::I16) body_os_ << "    movsx rax, word ptr [rax]\n";
+        else if (t.kind == TypeKind::I32) body_os_ << "    movsxd rax, dword ptr [rax]\n";
+        else if (t.kind == TypeKind::U8 || t.kind == TypeKind::Bool)
+                                          body_os_ << "    movzx eax, byte ptr [rax]\n";
+        else if (t.kind == TypeKind::U16) body_os_ << "    movzx eax, word ptr [rax]\n";
+        else if (t.kind == TypeKind::U32) body_os_ << "    mov eax, dword ptr [rax]\n";
+        else                              body_os_ << "    mov rax, qword ptr [rax]\n";
+    }
+
+    void emit_store_to_addr_rcx(const F1uxType& t) {
+        if (t.kind == TypeKind::F32)      body_os_ << "    movss dword ptr [rcx], xmm0\n";
+        else if (t.kind == TypeKind::F64) body_os_ << "    movsd qword ptr [rcx], xmm0\n";
+        else if (t.kind == TypeKind::I8 || t.kind == TypeKind::U8 || t.kind == TypeKind::Bool)
+                                          body_os_ << "    mov byte ptr [rcx], al\n";
+        else if (t.kind == TypeKind::I16 || t.kind == TypeKind::U16)
+                                          body_os_ << "    mov word ptr [rcx], ax\n";
+        else if (t.kind == TypeKind::I32 || t.kind == TypeKind::U32)
+                                          body_os_ << "    mov dword ptr [rcx], eax\n";
+        else                              body_os_ << "    mov qword ptr [rcx], rax\n";
+    }
+
+    bool emit_unary(Expr& e, int64_t agg_dest_off, std::string& err) {
+        if (e.op == "&") {
+            if (e.lhs->kind != Expr::Kind::Var) {
+                err = "'&' requires a variable";
+                return false;
+            }
+            auto it = locals_.find(e.lhs->str_val);
+            if (it != locals_.end()) {
+                body_os_ << "    lea rax, [rbp - " << it->second.rbp_offset << "]\n";
+                return true;
+            }
+            if (fn_sigs_.count(e.lhs->str_val) != 0) {
+                body_os_ << "    lea rax, [rip + " << mangle_sym(e.lhs->str_val) << "]\n";
+                return true;
+            }
+            err = "Unknown variable '" + e.lhs->str_val + "' for '&'";
+            return false;
+        }
+        if (e.op == "*") {
+            if (!emit_expr(*e.lhs, 0, err)) return false;
+            if (e.inferred_type.kind == TypeKind::F32) {
+                body_os_ << "    movss xmm0, dword ptr [rax]\n";
+            } else if (e.inferred_type.kind == TypeKind::F64) {
+                body_os_ << "    movsd xmm0, qword ptr [rax]\n";
+            } else if (e.inferred_type.kind == TypeKind::I32) {
+                body_os_ << "    movsxd rax, dword ptr [rax]\n";
+            } else {
+                body_os_ << "    mov rax, qword ptr [rax]\n";
+            }
+            return true;
+        }
+        if (!e.op.empty() && e.op[0] == '.') {
+            if (e.lhs->kind == Expr::Kind::Var && e.lhs->str_val == "Key") {
+                const std::string k = e.op.substr(1);
+                int kc = 0;
+                if (k.size() == 1 && k[0] >= 'A' && k[0] <= 'Z') kc = k[0];
+                else if (k.size() == 1 && k[0] >= '0' && k[0] <= '9') kc = k[0];
+                else if (k == "Space")     kc = 32;
+                else if (k == "Escape")    kc = 256;
+                else if (k == "Enter")     kc = 257;
+                else if (k == "Tab")       kc = 258;
+                else if (k == "Backspace") kc = 259;
+                else if (k == "Right")     kc = 262;
+                else if (k == "Left")      kc = 263;
+                else if (k == "Down")      kc = 264;
+                else if (k == "Up")        kc = 265;
+                else if (k == "LeftShift") kc = 340;
+                else if (k == "LeftCtrl")  kc = 341;
+                else if (k == "RightShift") kc = 344;
+                else if (k == "RightCtrl")  kc = 345;
+                else if (k == "Delete")    kc = 261;
+                else if (k == "Insert")    kc = 260;
+                else if (k == "Home")      kc = 268;
+                else if (k == "End")       kc = 269;
+                else if (k == "PageUp")    kc = 266;
+                else if (k == "PageDown")  kc = 267;
+                else if (k == "F1")  kc = 290;
+                else if (k == "F2")  kc = 291;
+                else if (k == "F3")  kc = 292;
+                else if (k == "F4")  kc = 293;
+                else if (k == "F5")  kc = 294;
+                else if (k == "F6")  kc = 295;
+                else if (k == "F7")  kc = 296;
+                else if (k == "F8")  kc = 297;
+                else if (k == "F9")  kc = 298;
+                else if (k == "F10") kc = 299;
+                else if (k == "F11") kc = 300;
+                else if (k == "F12") kc = 301;
+                body_os_ << "    mov eax, " << kc << "\n";
+                return true;
+            }
+            if (e.lhs->kind == Expr::Kind::Var && e.lhs->str_val == "Mouse") {
+                const std::string m = e.op.substr(1);
+                int mc = (m == "Right") ? 1 : ((m == "Middle") ? 2 : 0);
+                body_os_ << "    mov eax, " << mc << "\n";
+                return true;
+            }
+            if (e.lhs->kind == Expr::Kind::Unary && e.lhs->op == ".Color" &&
+                e.lhs->lhs && e.lhs->lhs->kind == Expr::Kind::Var && e.lhs->lhs->str_val == "gfx") {
+                const std::string cn = e.op.substr(1);
+                float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+                if (cn == "Black")       { r = 0.0f; g = 0.0f; b = 0.0f; }
+                else if (cn == "Red")    { r = 1.0f; g = 0.2f; b = 0.2f; }
+                else if (cn == "Green")  { r = 0.2f; g = 0.9f; b = 0.3f; }
+                else if (cn == "Blue")   { r = 0.2f; g = 0.5f; b = 1.0f; }
+                else if (cn == "Orange") { r = 1.0f; g = 0.55f; b = 0.0f; }
+                else if (cn == "Cyan")   { r = 0.2f; g = 0.85f; b = 0.95f; }
+                else if (cn == "Yellow") { r = 1.0f; g = 0.9f; b = 0.2f; }
+                else if (cn == "Gray")   { r = 0.5f; g = 0.5f; b = 0.5f; }
+                const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 4);
+                const float rgba[4] = {r, g, b, a};
+                for (int i = 0; i < 4; ++i) {
+                    const std::string lbl = intern_f32(rgba[i]);
+                    body_os_ << "    mov eax, dword ptr [rip + " << lbl << "]\n";
+                    body_os_ << "    mov dword ptr [rbp - " << (dst - i * 4) << "], eax\n";
+                }
+                return true;
+            }
+            const F1uxType sub_t = e.lhs->inferred_type;
+            const F1uxType st_t = (sub_t.kind == TypeKind::Ptr && sub_t.pointee) ? *sub_t.pointee : sub_t;
+            if (e.op == ".len" && st_t.kind == TypeKind::Array) {
+                body_os_ << "    mov rax, " << st_t.array_len << "\n";
+                return true;
+            }
+            if (st_t.kind == TypeKind::Struct ||
+                ((st_t.kind == TypeKind::Vec2 || st_t.kind == TypeKind::Vec3 || st_t.kind == TypeKind::Vec4) &&
+                 e.op != ".data" && e.op != ".len")) {
+                if (!emit_lvalue_addr(e, err)) return false;
+                emit_load_from_addr_rax(e.inferred_type, agg_dest_off);
+                return true;
+            }
+            if (e.lhs->kind != Expr::Kind::Var) {
+                err = "Field access requires a variable";
+                return false;
+            }
+            auto it = locals_.find(e.lhs->str_val);
+            if (it == locals_.end()) {
+                err = "Unknown variable '" + e.lhs->str_val + "'";
+                return false;
+            }
+            const int64_t base = it->second.rbp_offset;
+            if (e.op == ".x" || e.op == ".r")      body_os_ << "    movss xmm0, dword ptr [rbp - " << base << "]\n";
+            else if (e.op == ".y" || e.op == ".g") body_os_ << "    movss xmm0, dword ptr [rbp - " << (base - 4) << "]\n";
+            else if (e.op == ".z" || e.op == ".b") body_os_ << "    movss xmm0, dword ptr [rbp - " << (base - 8) << "]\n";
+            else if (e.op == ".w" || e.op == ".a") body_os_ << "    movss xmm0, dword ptr [rbp - " << (base - 12) << "]\n";
+            else if (e.op == ".data")              body_os_ << "    mov rax, qword ptr [rbp - " << base << "]\n";
+            else if (e.op == ".len")               body_os_ << "    mov rax, qword ptr [rbp - " << (base - 8) << "]\n";
+            else {
+                err = "Unknown field '" + e.op + "'";
+                return false;
+            }
+            return true;
+        }
+        if (e.op == "-" && (e.inferred_type.kind == TypeKind::Vec2 ||
+                            e.inferred_type.kind == TypeKind::Vec3 ||
+                            e.inferred_type.kind == TypeKind::Vec4)) {
+            const int ncomp = static_cast<int>(e.inferred_type.size_bytes() / 4);
+            const int64_t src_slot = alloc_stack(e.inferred_type.size_bytes(), 4);
+            const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(e.inferred_type.size_bytes(), 4);
+            if (!emit_store_expr_to_slot(*e.lhs, e.inferred_type, src_slot, err)) return false;
+            const std::string mask = intern_f32(-0.0f);
+            for (int i = 0; i < ncomp; ++i) {
+                body_os_ << "    movss xmm0, dword ptr [rbp - " << (src_slot - i * 4) << "]\n";
+                body_os_ << "    xorps xmm0, xmmword ptr [rip + " << mask << "]\n";
+                body_os_ << "    movss dword ptr [rbp - " << (dst - i * 4) << "], xmm0\n";
+            }
+            return true;
+        }
+        if (!emit_expr(*e.lhs, 0, err)) return false;
+        if (e.op == "-") {
+            if (e.inferred_type.kind == TypeKind::F64) {
+                const std::string mask = intern_f64(-0.0);
+                body_os_ << "    xorpd xmm0, xmmword ptr [rip + " << mask << "]\n";
+            } else if (e.inferred_type.kind == TypeKind::F32) {
+                const std::string mask = intern_f32(-0.0f);
+                body_os_ << "    xorps xmm0, xmmword ptr [rip + " << mask << "]\n";
+            } else {
+                body_os_ << "    neg rax\n";
+            }
+        } else if (e.op == "!" || e.op == "not") {
+            body_os_ << "    test al, al\n";
+            body_os_ << "    sete al\n";
+            body_os_ << "    movzx eax, al\n";
+        } else if (e.op == "~") {
+            body_os_ << "    not rax\n";
+            emit_convert_scalar(F1uxType::make(TypeKind::U64), e.inferred_type);
+        }
+        return true;
+    }
+
+    bool emit_binary(Expr& e, int64_t agg_dest_off, std::string& err) {
+        if (e.op == "and" || e.op == "or") {
+            const std::string sc_lbl  = new_label("logic_sc");
+            const std::string end_lbl = new_label("logic_end");
+            if (!emit_expr(*e.lhs, 0, err)) return false;
+            body_os_ << "    test al, al\n";
+            body_os_ << (e.op == "and" ? "    jz " : "    jnz ") << sc_lbl << "\n";
+            if (!emit_expr(*e.rhs, 0, err)) return false;
+            body_os_ << "    test al, al\n";
+            body_os_ << "    setne al\n";
+            body_os_ << "    movzx eax, al\n";
+            body_os_ << "    jmp " << end_lbl << "\n";
+            body_os_ << sc_lbl << ":\n";
+            body_os_ << "    mov eax, " << (e.op == "and" ? 0 : 1) << "\n";
+            body_os_ << end_lbl << ":\n";
+            return true;
+        }
+
+        if (e.op == "@") {
+            const F1uxType tns = F1uxType::make_tensor({});
+            const int64_t lhs_slot = alloc_stack(8, 8);
+            const int64_t rhs_slot = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.lhs, tns, lhs_slot, err)) return false;
+            if (!emit_store_expr_to_slot(*e.rhs, tns, rhs_slot, err)) return false;
+            emit_abi_call("f1ux_matmul_new", {{tns, lhs_slot}, {tns, rhs_slot}}, false, tns, 0);
+            return true;
+        }
+
+        const F1uxType lt = e.lhs->inferred_type;
+        const F1uxType rt = e.rhs->inferred_type;
+        if (lt.kind == TypeKind::Vec2 || lt.kind == TypeKind::Vec3 || lt.kind == TypeKind::Vec4 ||
+            rt.kind == TypeKind::Vec2 || rt.kind == TypeKind::Vec3 || rt.kind == TypeKind::Vec4) {
+            const F1uxType vt = (lt.kind == TypeKind::Vec2 || lt.kind == TypeKind::Vec3 || lt.kind == TypeKind::Vec4) ? lt : rt;
+            const int ncomp = static_cast<int>(vt.size_bytes() / 4);
+            const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(vt.size_bytes(), 4);
+            const int64_t lslot = alloc_stack(std::max<int64_t>(8, lt.size_bytes()), 4);
+            const int64_t rslot = alloc_stack(std::max<int64_t>(8, rt.size_bytes()), 4);
+            if (lt.is_aggregate()) {
+                if (!emit_store_expr_to_slot(*e.lhs, vt, lslot, err)) return false;
+            } else {
+                if (!emit_store_expr_to_slot(*e.lhs, F1uxType::make(TypeKind::F32), lslot, err)) return false;
+            }
+            if (rt.is_aggregate()) {
+                if (!emit_store_expr_to_slot(*e.rhs, vt, rslot, err)) return false;
+            } else {
+                if (!emit_store_expr_to_slot(*e.rhs, F1uxType::make(TypeKind::F32), rslot, err)) return false;
+            }
+            for (int i = 0; i < ncomp; ++i) {
+                const int64_t loff = lt.is_aggregate() ? (lslot - i * 4) : lslot;
+                const int64_t roff = rt.is_aggregate() ? (rslot - i * 4) : rslot;
+                body_os_ << "    movss xmm0, dword ptr [rbp - " << loff << "]\n";
+                body_os_ << "    movss xmm1, dword ptr [rbp - " << roff << "]\n";
+                if (e.op == "+")      body_os_ << "    addss xmm0, xmm1\n";
+                else if (e.op == "-") body_os_ << "    subss xmm0, xmm1\n";
+                else if (e.op == "*") body_os_ << "    mulss xmm0, xmm1\n";
+                else if (e.op == "/") body_os_ << "    divss xmm0, xmm1\n";
+                body_os_ << "    movss dword ptr [rbp - " << (dst - i * 4) << "], xmm0\n";
+            }
+            return true;
+        }
+        const bool is_flt = lt.is_float() || rt.is_float();
+        const bool is_f32 = (lt.kind == TypeKind::F32 && rt.kind == TypeKind::F32);
+        const bool is_uns = !is_flt && (lt.is_unsigned_int() || rt.is_unsigned_int());
+        const F1uxType op_type = is_flt
+            ? F1uxType::make(is_f32 ? TypeKind::F32 : TypeKind::F64)
+            : F1uxType::make(is_uns ? TypeKind::U64 : TypeKind::I64);
+
+        if (e.op == "**" && is_flt) {
+            const F1uxType f64_t = F1uxType::make(TypeKind::F64);
+            const int64_t lhs_slot = alloc_stack(8, 8);
+            const int64_t rhs_slot = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.lhs, f64_t, lhs_slot, err)) return false;
+            if (!emit_store_expr_to_slot(*e.rhs, f64_t, rhs_slot, err)) return false;
+            emit_abi_call("pow", {{f64_t, lhs_slot}, {f64_t, rhs_slot}}, false, f64_t, 0);
+            if (is_f32) {
+                body_os_ << "    cvtsd2ss xmm0, xmm0\n";
+            }
+            return true;
+        }
+
+        const int64_t lhs_slot = alloc_stack(8, 8);
+        if (!emit_store_expr_to_slot(*e.lhs, op_type, lhs_slot, err)) return false;
+        if (!emit_expr(*e.rhs, 0, err)) return false;
+        emit_convert_scalar(rt, op_type);
+
+        if (is_flt) {
+            if (is_f32) {
+                body_os_ << "    movss xmm1, xmm0\n";
+                body_os_ << "    movss xmm0, dword ptr [rbp - " << lhs_slot << "]\n";
+                if (e.op == "+")      body_os_ << "    addss xmm0, xmm1\n";
+                else if (e.op == "-") body_os_ << "    subss xmm0, xmm1\n";
+                else if (e.op == "*") body_os_ << "    mulss xmm0, xmm1\n";
+                else if (e.op == "/") body_os_ << "    divss xmm0, xmm1\n";
+                else {
+                    body_os_ << "    ucomiss xmm0, xmm1\n";
+                    emit_float_cc(e.op);
+                }
+            } else {
+                body_os_ << "    movsd xmm1, xmm0\n";
+                body_os_ << "    movsd xmm0, qword ptr [rbp - " << lhs_slot << "]\n";
+                if (e.op == "+")      body_os_ << "    addsd xmm0, xmm1\n";
+                else if (e.op == "-") body_os_ << "    subsd xmm0, xmm1\n";
+                else if (e.op == "*") body_os_ << "    mulsd xmm0, xmm1\n";
+                else if (e.op == "/") body_os_ << "    divsd xmm0, xmm1\n";
+                else {
+                    body_os_ << "    ucomisd xmm0, xmm1\n";
+                    emit_float_cc(e.op);
+                }
+            }
+            return true;
+        }
+
+        body_os_ << "    mov rcx, rax\n";
+        body_os_ << "    mov rax, qword ptr [rbp - " << lhs_slot << "]\n";
+        if (e.op == "+")       body_os_ << "    add rax, rcx\n";
+        else if (e.op == "-")  body_os_ << "    sub rax, rcx\n";
+        else if (e.op == "*")  body_os_ << "    imul rax, rcx\n";
+        else if (e.op == "<<") body_os_ << "    shl rax, cl\n";
+        else if (e.op == ">>") body_os_ << (is_uns ? "    shr rax, cl\n" : "    sar rax, cl\n");
+        else if (e.op == "&")  body_os_ << "    and rax, rcx\n";
+        else if (e.op == "|")  body_os_ << "    or rax, rcx\n";
+        else if (e.op == "^")  body_os_ << "    xor rax, rcx\n";
+        else if (e.op == "**") {
+            const std::string loop_lbl = new_label("pow_loop");
+            const std::string even_lbl = new_label("pow_even");
+            const std::string zero_lbl = new_label("pow_zero");
+            const std::string done_lbl = new_label("pow_done");
+            body_os_ << "    mov rdx, 1\n";
+            body_os_ << "    test rcx, rcx\n";
+            body_os_ << "    js " << zero_lbl << "\n";
+            body_os_ << loop_lbl << ":\n";
+            body_os_ << "    test rcx, rcx\n";
+            body_os_ << "    jz " << done_lbl << "\n";
+            body_os_ << "    test rcx, 1\n";
+            body_os_ << "    jz " << even_lbl << "\n";
+            body_os_ << "    imul rdx, rax\n";
+            body_os_ << even_lbl << ":\n";
+            body_os_ << "    imul rax, rax\n";
+            body_os_ << "    shr rcx, 1\n";
+            body_os_ << "    jmp " << loop_lbl << "\n";
+            body_os_ << zero_lbl << ":\n";
+            body_os_ << "    xor edx, edx\n";
+            body_os_ << done_lbl << ":\n";
+            body_os_ << "    mov rax, rdx\n";
+        } else if (e.op == "/") {
+            if (is_uns) body_os_ << "    xor edx, edx\n    div rcx\n";
+            else        body_os_ << "    cqo\n    idiv rcx\n";
+        } else if (e.op == "%") {
+            if (is_uns) body_os_ << "    xor edx, edx\n    div rcx\n    mov rax, rdx\n";
+            else        body_os_ << "    cqo\n    idiv rcx\n    mov rax, rdx\n";
+        } else {
+            body_os_ << "    cmp rax, rcx\n";
+            if (e.op == "==")      body_os_ << "    sete al\n";
+            else if (e.op == "!=") body_os_ << "    setne al\n";
+            else if (e.op == "<")  body_os_ << (is_uns ? "    setb al\n"  : "    setl al\n");
+            else if (e.op == "<=") body_os_ << (is_uns ? "    setbe al\n" : "    setle al\n");
+            else if (e.op == ">")  body_os_ << (is_uns ? "    seta al\n"  : "    setg al\n");
+            else if (e.op == ">=") body_os_ << (is_uns ? "    setae al\n" : "    setge al\n");
+            body_os_ << "    movzx eax, al\n";
+        }
+        return true;
+    }
+
+    void emit_float_cc(const std::string& op) {
+        if (op == "==")      body_os_ << "    sete al\n";
+        else if (op == "!=") body_os_ << "    setne al\n";
+        else if (op == "<")  body_os_ << "    setb al\n";
+        else if (op == "<=") body_os_ << "    setbe al\n";
+        else if (op == ">")  body_os_ << "    seta al\n";
+        else if (op == ">=") body_os_ << "    setae al\n";
+        body_os_ << "    movzx eax, al\n";
+    }
+
+    bool emit_method_call(Expr& e, int64_t agg_dest_off, std::string& err) {
+        const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+        const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+
+        if (e.lhs->kind == Expr::Kind::Var) {
+            const std::string& ns = e.lhs->str_val;
+            if (ns == "math") {
+                if (e.op == "abs" || e.op == "min" || e.op == "max" || e.op == "clamp" ||
+                    e.op == "sqrt" || e.op == "sin" || e.op == "cos" ||
+                    e.op == "tan" || e.op == "floor" || e.op == "ceil") {
+                    e.str_val = e.op;
+                    return emit_call(e, agg_dest_off, err);
+                }
+                if (e.op == "dot" && e.args.size() == 2) {
+                    const F1uxType vt = e.args[0]->inferred_type;
+                    const int ncomp = static_cast<int>(vt.size_bytes() / 4);
+                    const int64_t sa = alloc_stack(vt.size_bytes(), 4);
+                    const int64_t sb = alloc_stack(vt.size_bytes(), 4);
+                    if (!emit_store_expr_to_slot(*e.args[0], vt, sa, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], vt, sb, err)) return false;
+                    body_os_ << "    xorps xmm0, xmm0\n";
+                    for (int i = 0; i < ncomp; ++i) {
+                        body_os_ << "    movss xmm1, dword ptr [rbp - " << (sa - i * 4) << "]\n";
+                        body_os_ << "    mulss xmm1, dword ptr [rbp - " << (sb - i * 4) << "]\n";
+                        body_os_ << "    addss xmm0, xmm1\n";
+                    }
+                    return true;
+                }
+                if ((e.op == "length_sq" || e.op == "length") && e.args.size() == 1) {
+                    const F1uxType vt = e.args[0]->inferred_type;
+                    const int ncomp = static_cast<int>(vt.size_bytes() / 4);
+                    const int64_t sv = alloc_stack(vt.size_bytes(), 4);
+                    if (!emit_store_expr_to_slot(*e.args[0], vt, sv, err)) return false;
+                    body_os_ << "    xorps xmm0, xmm0\n";
+                    for (int i = 0; i < ncomp; ++i) {
+                        body_os_ << "    movss xmm1, dword ptr [rbp - " << (sv - i * 4) << "]\n";
+                        body_os_ << "    mulss xmm1, xmm1\n";
+                        body_os_ << "    addss xmm0, xmm1\n";
+                    }
+                    if (e.op == "length") body_os_ << "    sqrtss xmm0, xmm0\n";
+                    return true;
+                }
+                if (e.op == "normalize" && e.args.size() == 1) {
+                    const F1uxType vt = e.args[0]->inferred_type;
+                    const int ncomp = static_cast<int>(vt.size_bytes() / 4);
+                    const int64_t sv  = alloc_stack(vt.size_bytes(), 4);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(vt.size_bytes(), 4);
+                    if (!emit_store_expr_to_slot(*e.args[0], vt, sv, err)) return false;
+                    body_os_ << "    xorps xmm2, xmm2\n";
+                    for (int i = 0; i < ncomp; ++i) {
+                        body_os_ << "    movss xmm1, dword ptr [rbp - " << (sv - i * 4) << "]\n";
+                        body_os_ << "    mulss xmm1, xmm1\n";
+                        body_os_ << "    addss xmm2, xmm1\n";
+                    }
+                    body_os_ << "    sqrtss xmm2, xmm2\n";
+                    for (int i = 0; i < ncomp; ++i) {
+                        body_os_ << "    movss xmm0, dword ptr [rbp - " << (sv - i * 4) << "]\n";
+                        body_os_ << "    divss xmm0, xmm2\n";
+                        body_os_ << "    movss dword ptr [rbp - " << (dst - i * 4) << "], xmm0\n";
+                    }
+                    return true;
+                }
+                if (e.op == "cross" && e.args.size() == 2) {
+                    const F1uxType v3 = F1uxType::make(TypeKind::Vec3);
+                    const int64_t sa  = alloc_stack(12, 4);
+                    const int64_t sb  = alloc_stack(12, 4);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(12, 4);
+                    if (!emit_store_expr_to_slot(*e.args[0], v3, sa, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], v3, sb, err)) return false;
+                    auto comp = [&](int dst_i, int a1, int b1, int a2, int b2) {
+                        body_os_ << "    movss xmm0, dword ptr [rbp - " << (sa - a1 * 4) << "]\n";
+                        body_os_ << "    mulss xmm0, dword ptr [rbp - " << (sb - b1 * 4) << "]\n";
+                        body_os_ << "    movss xmm1, dword ptr [rbp - " << (sa - a2 * 4) << "]\n";
+                        body_os_ << "    mulss xmm1, dword ptr [rbp - " << (sb - b2 * 4) << "]\n";
+                        body_os_ << "    subss xmm0, xmm1\n";
+                        body_os_ << "    movss dword ptr [rbp - " << (dst - dst_i * 4) << "], xmm0\n";
+                    };
+                    comp(0, 1, 2, 2, 1);
+                    comp(1, 2, 0, 0, 2);
+                    comp(2, 0, 1, 1, 0);
+                    return true;
+                }
+            }
+            if (ns == "gfx") {
+                const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+                const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+                if (e.op == "Window" && e.args.size() >= 3) {
+                    const int64_t s0 = alloc_stack(8, 8);
+                    const int64_t s1 = alloc_stack(8, 8);
+                    const int64_t s2 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], i32_t, s1, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], i32_t, s2, err)) return false;
+                    emit_abi_call("f1ux_window_open", {{ptr_t, s0}, {i32_t, s1}, {i32_t, s2}}, false, ptr_t, 0);
+                    return true;
+                }
+                if ((e.op == "rgb" || e.op == "rgba") && e.args.size() >= 3) {
+                    const int64_t s0 = alloc_stack(8, 8);
+                    const int64_t s1 = alloc_stack(8, 8);
+                    const int64_t s2 = alloc_stack(8, 8);
+                    const int64_t s3 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], i32_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], i32_t, s1, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], i32_t, s2, err)) return false;
+                    if (e.args.size() >= 4) {
+                        if (!emit_store_expr_to_slot(*e.args[3], i32_t, s3, err)) return false;
+                    } else {
+                        body_os_ << "    mov dword ptr [rbp - " << s3 << "], 255\n";
+                    }
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 4);
+                    emit_abi_call("f1ux_color_rgb8", {{i32_t, s0}, {i32_t, s1}, {i32_t, s2}, {i32_t, s3}}, false, v4_t, dst);
+                    return true;
+                }
+                if (e.op == "color" && e.args.size() == 4) {
+                    const int64_t s0 = alloc_stack(8, 8), s1 = alloc_stack(8, 8), s2 = alloc_stack(8, 8), s3 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], f32_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], f32_t, s1, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], f32_t, s2, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[3], f32_t, s3, err)) return false;
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 4);
+                    emit_abi_call("f1ux_color", {{f32_t, s0}, {f32_t, s1}, {f32_t, s2}, {f32_t, s3}}, false, v4_t, dst);
+                    return true;
+                }
+            }
+            if (ns == "input") {
+                const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+                const F1uxType bl_t  = F1uxType::make(TypeKind::Bool);
+                const F1uxType v2_t  = F1uxType::make(TypeKind::Vec2);
+                if ((e.op == "key_down" || e.op == "key_pressed" || e.op == "mouse_down" || e.op == "mouse_pressed") &&
+                    e.args.size() == 1) {
+                    const int64_t s = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], i32_t, s, err)) return false;
+                    const std::string cname = (e.op == "key_down") ? "f1ux_key_down"
+                                            : (e.op == "key_pressed") ? "f1ux_key_pressed"
+                                            : (e.op == "mouse_down") ? "f1ux_mouse_button_down"
+                                            : "f1ux_mouse_button_pressed";
+                    emit_abi_call(cname, {{i32_t, s}}, false, bl_t, 0);
+                    return true;
+                }
+                if (e.op == "mouse_pos" || e.op == "mouse_delta") {
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(8, 4);
+                    emit_abi_call(e.op == "mouse_pos" ? "f1ux_mouse_pos" : "f1ux_mouse_delta", {}, false, v2_t, dst);
+                    return true;
+                }
+                if (e.op == "mouse_wheel") {
+                    emit_abi_call("f1ux_mouse_wheel", {}, false, F1uxType::make(TypeKind::F32), 0);
+                    return true;
+                }
+            }
+            if (ns == "mem" && e.op == "arena_create" && e.args.size() == 1) {
+                const int64_t s = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.args[0], i64_t, s, err)) return false;
+                emit_abi_call("f1ux_arena_create", {{i64_t, s}}, false, ptr_t, 0);
+                return true;
+            }
+            if (ns == "ml" && (e.op == "zeros" || e.op == "randn") && !e.args.empty() &&
+                e.args[0]->kind == Expr::Kind::ArrayLit) {
+                auto& dims = e.args[0]->args;
+                const F1uxType tns = F1uxType::make_tensor({});
+                if (dims.size() == 1 && e.op == "zeros") {
+                    const int64_t s0 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*dims[0], i64_t, s0, err)) return false;
+                    emit_abi_call("f1ux_tensor_create_1d", {{i64_t, s0}}, false, tns, 0);
+                    return true;
+                }
+                if (dims.size() == 2) {
+                    const int64_t s0 = alloc_stack(8, 8);
+                    const int64_t s1 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*dims[0], i64_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*dims[1], i64_t, s1, err)) return false;
+                    emit_abi_call(e.op == "zeros" ? "f1ux_zeros_2d" : "f1ux_randn_2d",
+                                  {{i64_t, s0}, {i64_t, s1}}, false, tns, 0);
+                    return true;
+                }
+            }
+        }
+
+        if (e.op == "alloc" && e.args.size() == 1) {
+            const int64_t sa  = alloc_stack(8, 8);
+            const int64_t ssz = alloc_stack(8, 8);
+            const int64_t sal = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.lhs, ptr_t, sa, err)) return false;
+            if (!emit_expr(*e.args[0], 0, err)) return false;
+            emit_convert_scalar(e.args[0]->inferred_type, i64_t);
+            const int64_t esz = std::max<int64_t>(1, e.target_type.size_bytes());
+            const int64_t eal = std::max<int64_t>(1, e.target_type.align_bytes());
+            body_os_ << "    imul rax, " << esz << "\n";
+            body_os_ << "    mov qword ptr [rbp - " << ssz << "], rax\n";
+            body_os_ << "    mov qword ptr [rbp - " << sal << "], " << eal << "\n";
+            emit_abi_call("f1ux_arena_alloc_aligned",
+                          {{ptr_t, sa}, {i64_t, ssz}, {i64_t, sal}}, false, ptr_t, 0);
+            return true;
+        }
+        if ((e.op == "reset" || e.op == "destroy" || e.op == "used") && e.args.empty()) {
+            const int64_t sa = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.lhs, ptr_t, sa, err)) return false;
+            const F1uxType ret_t = (e.op == "used") ? i64_t : F1uxType::make(TypeKind::Void);
+            emit_abi_call("f1ux_arena_" + e.op, {{ptr_t, sa}}, false, ret_t, 0);
+            return true;
+        }
+        if ((e.op == "is_open" || e.op == "present" || e.op == "close") && e.args.empty()) {
+            const int64_t sw = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.lhs, ptr_t, sw, err)) return false;
+            const F1uxType ret_t = (e.op == "is_open") ? F1uxType::make(TypeKind::Bool) : F1uxType::make(TypeKind::Void);
+            emit_abi_call("f1ux_window_" + e.op, {{ptr_t, sw}}, false, ret_t, 0);
+            return true;
+        }
+        if (e.op == "clear" && e.args.size() == 1) {
+            const F1uxType v4_t = F1uxType::make(TypeKind::Vec4);
+            const int64_t sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*e.args[0], v4_t, sc, err)) return false;
+            emit_abi_call("f1ux_begin_frame", {{v4_t, sc}}, false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        if (e.op == "delta_time" || e.op == "fps" || e.op == "width" || e.op == "height") {
+            const std::string cname = (e.op == "delta_time") ? "f1ux_delta_time"
+                                    : (e.op == "fps") ? "f1ux_fps"
+                                    : (e.op == "width") ? "f1ux_screen_width" : "f1ux_screen_height";
+            const F1uxType ret_t = (e.op == "delta_time") ? F1uxType::make(TypeKind::F32) : F1uxType::make(TypeKind::I32);
+            emit_abi_call(cname, {}, false, ret_t, 0);
+            return true;
+        }
+        auto find_arg = [&](size_t pos, const char* nm) -> Expr* {
+            for (size_t i = 0; i < e.args.size(); ++i) {
+                if (i < e.arg_names.size() && e.arg_names[i] == nm) return e.args[i].get();
+            }
+            if (pos < e.args.size() && (pos >= e.arg_names.size() || e.arg_names[pos].empty())) {
+                return e.args[pos].get();
+            }
+            return nullptr;
+        };
+        if (e.op == "text" && !e.args.empty()) {
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+            Expr* a_txt = find_arg(0, "text");
+            Expr* a_x   = find_arg(1, "x");
+            Expr* a_y   = find_arg(2, "y");
+            Expr* a_sz  = find_arg(3, "size");
+            Expr* a_col = find_arg(4, "color");
+            const int64_t st = alloc_stack(8, 8), sx = alloc_stack(8, 8), sy = alloc_stack(8, 8),
+                          ss = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*a_txt, ptr_t, st, err)) return false;
+            if (a_x) { if (!emit_store_expr_to_slot(*a_x, f32_t, sx, err)) return false; }
+            else     { body_os_ << "    mov dword ptr [rbp - " << sx << "], 0\n"; }
+            if (a_y) { if (!emit_store_expr_to_slot(*a_y, f32_t, sy, err)) return false; }
+            else     { body_os_ << "    mov dword ptr [rbp - " << sy << "], 0\n"; }
+            if (a_sz) { if (!emit_store_expr_to_slot(*a_sz, f32_t, ss, err)) return false; }
+            else      { const std::string l = intern_f32(18.0f); body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << ss << "], eax\n"; }
+            if (a_col) { if (!emit_store_expr_to_slot(*a_col, v4_t, sc, err)) return false; }
+            else       { const std::string l = intern_f32(1.0f); for (int i = 0; i < 4; ++i) body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << (sc - i * 4) << "], eax\n"; }
+            emit_abi_call("f1ux_draw_text", {{ptr_t, st}, {f32_t, sx}, {f32_t, sy}, {f32_t, ss}, {v4_t, sc}},
+                          false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        if (e.op == "draw_rect" && e.args.size() >= 5) {
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+            Expr* a_x = find_arg(0, "x"); Expr* a_y = find_arg(1, "y");
+            Expr* a_w = find_arg(2, "w"); Expr* a_h = find_arg(3, "h");
+            Expr* a_c = find_arg(4, "color"); Expr* a_r = find_arg(5, "radius");
+            const int64_t sx = alloc_stack(8, 8), sy = alloc_stack(8, 8), sw = alloc_stack(8, 8),
+                          sh = alloc_stack(8, 8), sr = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*a_x, f32_t, sx, err)) return false;
+            if (!emit_store_expr_to_slot(*a_y, f32_t, sy, err)) return false;
+            if (!emit_store_expr_to_slot(*a_w, f32_t, sw, err)) return false;
+            if (!emit_store_expr_to_slot(*a_h, f32_t, sh, err)) return false;
+            if (a_r) { if (!emit_store_expr_to_slot(*a_r, f32_t, sr, err)) return false; }
+            else     { body_os_ << "    mov dword ptr [rbp - " << sr << "], 0\n"; }
+            if (!emit_store_expr_to_slot(*a_c, v4_t, sc, err)) return false;
+            emit_abi_call("f1ux_draw_rect_rounded", {{f32_t, sx}, {f32_t, sy}, {f32_t, sw}, {f32_t, sh}, {f32_t, sr}, {v4_t, sc}},
+                          false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        if (e.op == "draw_circle" && e.args.size() >= 4) {
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+            Expr* a_x = find_arg(0, "x"); Expr* a_y = find_arg(1, "y");
+            Expr* a_r = find_arg(2, "radius"); Expr* a_c = find_arg(3, "color");
+            const int64_t sx = alloc_stack(8, 8), sy = alloc_stack(8, 8), sr = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*a_x, f32_t, sx, err)) return false;
+            if (!emit_store_expr_to_slot(*a_y, f32_t, sy, err)) return false;
+            if (!emit_store_expr_to_slot(*a_r, f32_t, sr, err)) return false;
+            if (!emit_store_expr_to_slot(*a_c, v4_t, sc, err)) return false;
+            emit_abi_call("f1ux_draw_circle", {{f32_t, sx}, {f32_t, sy}, {f32_t, sr}, {v4_t, sc}},
+                          false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        if (e.op == "draw_line" && e.args.size() >= 4) {
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+            Expr* a_x1 = find_arg(0, "x1"); Expr* a_y1 = find_arg(1, "y1");
+            Expr* a_x2 = find_arg(2, "x2"); Expr* a_y2 = find_arg(3, "y2");
+            Expr* a_th = find_arg(4, "thickness"); Expr* a_c = find_arg(5, "color");
+            const int64_t s1 = alloc_stack(8, 8), s2 = alloc_stack(8, 8), s3 = alloc_stack(8, 8),
+                          s4 = alloc_stack(8, 8), st = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*a_x1, f32_t, s1, err)) return false;
+            if (!emit_store_expr_to_slot(*a_y1, f32_t, s2, err)) return false;
+            if (!emit_store_expr_to_slot(*a_x2, f32_t, s3, err)) return false;
+            if (!emit_store_expr_to_slot(*a_y2, f32_t, s4, err)) return false;
+            if (a_th) { if (!emit_store_expr_to_slot(*a_th, f32_t, st, err)) return false; }
+            else      { const std::string l = intern_f32(1.0f); body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << st << "], eax\n"; }
+            if (a_c)  { if (!emit_store_expr_to_slot(*a_c, v4_t, sc, err)) return false; }
+            else      { const std::string l = intern_f32(1.0f); for (int i = 0; i < 4; ++i) body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << (sc - i * 4) << "], eax\n"; }
+            emit_abi_call("f1ux_draw_line", {{f32_t, s1}, {f32_t, s2}, {f32_t, s3}, {f32_t, s4}, {f32_t, st}, {v4_t, sc}},
+                          false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        err = "Unknown method '" + e.op + "' at line " + std::to_string(e.line);
+        return false;
+    }
+
+    bool emit_call(Expr& e, int64_t agg_dest_off, std::string& err) {
+        if (e.str_val == "print" || e.str_val == "print_raw") {
+            const bool is_raw = (e.str_val == "print_raw");
+            for (size_t i = 0; i < e.args.size(); ++i) {
+                auto& arg = *e.args[i];
+                const F1uxType at = arg.inferred_type;
+                const int64_t slot = alloc_stack(std::max<int64_t>(8, at.size_bytes()), at.align_bytes());
+                if (!emit_store_expr_to_slot(arg, at, slot, err)) return false;
+
+                if (at.kind == TypeKind::Str) {
+                    emit_abi_call("f1ux_print_str", {{at, slot}}, false, F1uxType::make(TypeKind::Void), 0);
+                } else if (at.is_float()) {
+                    const int64_t dslot = alloc_stack(8, 8);
+                    if (at.kind == TypeKind::F32) {
+                        body_os_ << "    cvtss2sd xmm0, dword ptr [rbp - " << slot << "]\n";
+                    } else {
+                        body_os_ << "    movsd xmm0, qword ptr [rbp - " << slot << "]\n";
+                    }
+                    body_os_ << "    movsd qword ptr [rbp - " << dslot << "], xmm0\n";
+                    emit_abi_call("f1ux_print_f64", {{F1uxType::make(TypeKind::F64), dslot}}, false,
+                                  F1uxType::make(TypeKind::Void), 0);
+                } else if (at.kind == TypeKind::Bool) {
+                    emit_abi_call("f1ux_print_bool", {{at, slot}}, false, F1uxType::make(TypeKind::Void), 0);
+                } else if (at.kind == TypeKind::Tensor) {
+                    emit_abi_call("f1ux_tensor_print", {{at, slot}}, false, F1uxType::make(TypeKind::Void), 0);
+                    continue;
+                } else {
+                    if (at.kind == TypeKind::I8) {
+                        body_os_ << "    movsx rax, byte ptr [rbp - " << slot << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                    } else if (at.kind == TypeKind::I16) {
+                        body_os_ << "    movsx rax, word ptr [rbp - " << slot << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                    } else if (at.kind == TypeKind::I32) {
+                        body_os_ << "    movsxd rax, dword ptr [rbp - " << slot << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                    } else if (at.kind == TypeKind::U8) {
+                        body_os_ << "    movzx eax, byte ptr [rbp - " << slot << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                    } else if (at.kind == TypeKind::U16) {
+                        body_os_ << "    movzx eax, word ptr [rbp - " << slot << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                    } else if (at.kind == TypeKind::U32) {
+                        body_os_ << "    mov eax, dword ptr [rbp - " << slot << "]\n";
+                        body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                    }
+                    emit_abi_call("f1ux_print_i64", {{F1uxType::make(TypeKind::I64), slot}}, false,
+                                  F1uxType::make(TypeKind::Void), 0);
+                }
+                if (!is_raw && i + 1 < e.args.size()) {
+                    const std::string sp = intern_string(" ");
+                    const int64_t sp_slot = alloc_stack(16, 8);
+                    body_os_ << "    lea rax, [rip + " << sp << "]\n";
+                    body_os_ << "    mov qword ptr [rbp - " << sp_slot << "], rax\n";
+                    body_os_ << "    mov qword ptr [rbp - " << (sp_slot - 8) << "], 1\n";
+                    emit_abi_call("f1ux_print_str", {{F1uxType::make(TypeKind::Str), sp_slot}}, false,
+                                  F1uxType::make(TypeKind::Void), 0);
+                }
+            }
+            if (!is_raw && (e.args.empty() || e.args.back()->inferred_type.kind != TypeKind::Tensor)) {
+                emit_abi_call("f1ux_print_newline", {}, false, F1uxType::make(TypeKind::Void), 0);
+            }
+            return true;
+        }
+
+        if (e.str_val == "cstr") {
+            if (e.args.size() != 1) {
+                err = "cstr() expects 1 argument";
+                return false;
+            }
+            if (e.args[0]->kind == Expr::Kind::StrLit) {
+                const std::string lbl = intern_string(e.args[0]->str_val);
+                body_os_ << "    lea rax, [rip + " << lbl << "]\n";
+                return true;
+            }
+            const int64_t tmp = alloc_stack(16, 8);
+            if (!emit_store_expr_to_slot(*e.args[0], F1uxType::make(TypeKind::Str), tmp, err)) return false;
+            body_os_ << "    mov rax, qword ptr [rbp - " << tmp << "]\n";
+            return true;
+        }
+
+        if (e.str_val == "syscall") {
+            if (e.args.empty() || e.args.size() > 7) {
+                err = "syscall() expects 1 to 7 arguments (num, a1..a6) at line " + std::to_string(e.line);
+                return false;
+            }
+            const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+            std::vector<int64_t> slots(e.args.size());
+            for (size_t i = 0; i < e.args.size(); ++i) {
+                const F1uxType at = e.args[i]->inferred_type;
+                if (!at.is_integer() && at.kind != TypeKind::Ptr) {
+                    err = "syscall() arguments must be integer or ptr at line " + std::to_string(e.line);
+                    return false;
+                }
+                slots[i] = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.args[i], i64_t, slots[i], err)) return false;
+            }
+            static const char* kSyscallRegs[] = {"rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"};
+            for (size_t i = 0; i < slots.size(); ++i) {
+                body_os_ << "    mov " << kSyscallRegs[i] << ", qword ptr [rbp - " << slots[i] << "]\n";
+            }
+            body_os_ << "    syscall\n";
+            return true;
+        }
+
+        if (struct_decls_.count(e.str_val) != 0) {
+            const StructDecl* sd = struct_decls_[e.str_val];
+            const int64_t dst = (agg_dest_off != 0) ? agg_dest_off
+                : alloc_stack(sd->size_bytes, sd->align_bytes);
+            for (int64_t pos = 0; pos < sd->size_bytes; pos += 8) {
+                body_os_ << "    mov qword ptr [rbp - " << (dst - pos) << "], 0\n";
+            }
+            std::vector<Expr*> field_vals(sd->fields.size(), nullptr);
+            size_t pos_idx = 0;
+            bool seen_named = false;
+            for (size_t i = 0; i < e.args.size(); ++i) {
+                const std::string aname = (i < e.arg_names.size()) ? e.arg_names[i] : "";
+                if (aname.empty()) {
+                    if (seen_named || pos_idx >= sd->fields.size()) {
+                        err = "Invalid positional argument in '" + sd->name + "' constructor";
+                        return false;
+                    }
+                    field_vals[pos_idx++] = e.args[i].get();
+                } else {
+                    seen_named = true;
+                    bool found = false;
+                    for (size_t k = 0; k < sd->fields.size(); ++k) {
+                        if (sd->fields[k].name == aname) {
+                            field_vals[k] = e.args[i].get();
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        err = "Unknown field '" + aname + "' in '" + sd->name + "' constructor";
+                        return false;
+                    }
+                }
+            }
+            for (size_t k = 0; k < sd->fields.size(); ++k) {
+                Expr* fv = field_vals[k];
+                if (!fv && sd->fields[k].default_val) {
+                    fv = sd->fields[k].default_val.get();
+                    infer_expr_type(*fv);
+                }
+                if (fv) {
+                    if (!emit_store_expr_to_slot(*fv, sd->fields[k].type, dst - sd->fields[k].offset, err)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (e.str_val == "abs" && e.args.size() == 1) {
+            const F1uxType at = e.args[0]->inferred_type;
+            if (at.is_float()) {
+                const F1uxType f64_t = F1uxType::make(TypeKind::F64);
+                const int64_t s = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.args[0], f64_t, s, err)) return false;
+                emit_abi_call("fabs", {{f64_t, s}}, false, f64_t, 0);
+                if (at.kind == TypeKind::F32) body_os_ << "    cvtsd2ss xmm0, xmm0\n";
+            } else {
+                if (!emit_expr(*e.args[0], 0, err)) return false;
+                emit_convert_scalar(at, F1uxType::make(TypeKind::I64));
+                body_os_ << "    cqo\n    xor rax, rdx\n    sub rax, rdx\n";
+            }
+            return true;
+        }
+
+        if ((e.str_val == "min" || e.str_val == "max") && e.args.size() == 2) {
+            const bool is_min = (e.str_val == "min");
+            const F1uxType t = e.inferred_type;
+            const int64_t s0 = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.args[0], t, s0, err)) return false;
+            if (!emit_expr(*e.args[1], 0, err)) return false;
+            emit_convert_scalar(e.args[1]->inferred_type, t);
+            const std::string lbl = new_label("minmax_done");
+            if (t.kind == TypeKind::F32) {
+                body_os_ << "    movss xmm1, dword ptr [rbp - " << s0 << "]\n";
+                body_os_ << "    ucomiss xmm1, xmm0\n";
+                body_os_ << (is_min ? "    jae " : "    jbe ") << lbl << "\n";
+                body_os_ << "    movss xmm0, xmm1\n";
+            } else if (t.kind == TypeKind::F64) {
+                body_os_ << "    movsd xmm1, qword ptr [rbp - " << s0 << "]\n";
+                body_os_ << "    ucomisd xmm1, xmm0\n";
+                body_os_ << (is_min ? "    jae " : "    jbe ") << lbl << "\n";
+                body_os_ << "    movsd xmm0, xmm1\n";
+            } else {
+                body_os_ << "    mov rcx, qword ptr [rbp - " << s0 << "]\n";
+                body_os_ << "    cmp rcx, rax\n";
+                body_os_ << (is_min ? "    jge " : "    jle ") << lbl << "\n";
+                body_os_ << "    mov rax, rcx\n";
+            }
+            body_os_ << lbl << ":\n";
+            return true;
+        }
+
+        if (e.str_val == "clamp" && e.args.size() == 3) {
+            const F1uxType t = e.inferred_type;
+            const int64_t sx  = alloc_stack(8, 8);
+            const int64_t slo = alloc_stack(8, 8);
+            const int64_t shi = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.args[0], t, sx,  err)) return false;
+            if (!emit_store_expr_to_slot(*e.args[1], t, slo, err)) return false;
+            if (!emit_store_expr_to_slot(*e.args[2], t, shi, err)) return false;
+            const std::string l1 = new_label("clamp_hi");
+            const std::string l2 = new_label("clamp_done");
+            if (t.kind == TypeKind::F32) {
+                body_os_ << "    movss xmm0, dword ptr [rbp - " << sx << "]\n";
+                body_os_ << "    movss xmm1, dword ptr [rbp - " << slo << "]\n";
+                body_os_ << "    ucomiss xmm0, xmm1\n    jae " << l1 << "\n    movss xmm0, xmm1\n";
+                body_os_ << l1 << ":\n    movss xmm1, dword ptr [rbp - " << shi << "]\n";
+                body_os_ << "    ucomiss xmm0, xmm1\n    jbe " << l2 << "\n    movss xmm0, xmm1\n";
+            } else if (t.kind == TypeKind::F64) {
+                body_os_ << "    movsd xmm0, qword ptr [rbp - " << sx << "]\n";
+                body_os_ << "    movsd xmm1, qword ptr [rbp - " << slo << "]\n";
+                body_os_ << "    ucomisd xmm0, xmm1\n    jae " << l1 << "\n    movsd xmm0, xmm1\n";
+                body_os_ << l1 << ":\n    movsd xmm1, qword ptr [rbp - " << shi << "]\n";
+                body_os_ << "    ucomisd xmm0, xmm1\n    jbe " << l2 << "\n    movsd xmm0, xmm1\n";
+            } else {
+                body_os_ << "    mov rax, qword ptr [rbp - " << sx << "]\n";
+                body_os_ << "    mov rcx, qword ptr [rbp - " << slo << "]\n";
+                body_os_ << "    cmp rax, rcx\n    jge " << l1 << "\n    mov rax, rcx\n";
+                body_os_ << l1 << ":\n    mov rcx, qword ptr [rbp - " << shi << "]\n";
+                body_os_ << "    cmp rax, rcx\n    jle " << l2 << "\n    mov rax, rcx\n";
+            }
+            body_os_ << l2 << ":\n";
+            return true;
+        }
+
+        std::string target_fn = e.str_val;
+        if (target_fn == "zeros" && e.args.size() == 1)      target_fn = "f1ux_tensor_create_1d";
+        else if (target_fn == "zeros" && e.args.size() == 2) target_fn = "f1ux_zeros_2d";
+        else if (target_fn == "randn" && e.args.size() == 2) target_fn = "f1ux_randn_2d";
+        else if (target_fn == "matmul")                      target_fn = "f1ux_matmul";
+        else if (target_fn == "tensor_add")                  target_fn = "f1ux_tensor_add";
+        else if (target_fn == "relu")                        target_fn = "f1ux_relu";
+
+        auto sig_it = fn_sigs_.find(target_fn);
+        if (sig_it == fn_sigs_.end()) {
+            err = "Call to undeclared function '" + e.str_val + "' at line " + std::to_string(e.line);
+            return false;
+        }
+        const FnSig& sig = sig_it->second;
+
+        std::vector<Expr*> call_args;
+        auto decl_it = fn_decls_.find(target_fn);
+        if (decl_it != fn_decls_.end() && !sig.is_variadic) {
+            const FnDecl* decl = decl_it->second;
+            call_args.assign(decl->params.size(), nullptr);
+            size_t pos_idx = 0;
+            bool seen_named = false;
+            for (size_t i = 0; i < e.args.size(); ++i) {
+                const std::string aname = (i < e.arg_names.size()) ? e.arg_names[i] : "";
+                if (aname.empty()) {
+                    if (seen_named) {
+                        err = "Positional argument after named argument in call to '" + e.str_val + "'";
+                        return false;
+                    }
+                    if (pos_idx >= decl->params.size()) {
+                        err = "Too many arguments in call to '" + e.str_val + "'";
+                        return false;
+                    }
+                    call_args[pos_idx++] = e.args[i].get();
+                } else {
+                    seen_named = true;
+                    bool found = false;
+                    for (size_t k = 0; k < decl->params.size(); ++k) {
+                        if (decl->params[k].name == aname) {
+                            if (call_args[k] != nullptr) {
+                                err = "Duplicate argument '" + aname + "' in call to '" + e.str_val + "'";
+                                return false;
+                            }
+                            call_args[k] = e.args[i].get();
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        err = "Unknown named argument '" + aname + "' in call to '" + e.str_val + "'";
+                        return false;
+                    }
+                }
+            }
+            for (size_t k = 0; k < decl->params.size(); ++k) {
+                if (call_args[k] == nullptr) {
+                    if (!decl->params[k].default_val) {
+                        err = "Missing argument '" + decl->params[k].name + "' in call to '" + e.str_val + "'";
+                        return false;
+                    }
+                    call_args[k] = decl->params[k].default_val.get();
+                    infer_expr_type(*call_args[k]);
+                }
+            }
+        } else {
+            call_args.reserve(e.args.size());
+            for (const auto& a : e.args) call_args.push_back(a.get());
+        }
+
+        std::vector<std::pair<F1uxType, int64_t>> evaluated;
+        evaluated.reserve(call_args.size());
+        for (size_t i = 0; i < call_args.size(); ++i) {
+            Expr& arg_expr = *call_args[i];
+            F1uxType param_t = (i < sig.params.size()) ? sig.params[i] : arg_expr.inferred_type;
+            if (param_t.kind == TypeKind::Ptr && arg_expr.inferred_type.kind == TypeKind::Str) {
+                const int64_t str_slot = alloc_stack(16, 8);
+                if (!emit_store_expr_to_slot(arg_expr, F1uxType::make(TypeKind::Str), str_slot, err)) return false;
+                const int64_t ptr_slot = alloc_stack(8, 8);
+                body_os_ << "    mov rax, qword ptr [rbp - " << str_slot << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << ptr_slot << "], rax\n";
+                evaluated.push_back({param_t, ptr_slot});
+                continue;
+            }
+            const int64_t slot = alloc_stack(std::max<int64_t>(8, param_t.size_bytes()), param_t.align_bytes());
+            if (!emit_store_expr_to_slot(arg_expr, param_t, slot, err)) return false;
+            evaluated.push_back({param_t, slot});
+        }
+
+        const int64_t ret_slot = sig.ret.is_aggregate()
+            ? ((agg_dest_off != 0) ? agg_dest_off : alloc_stack(sig.ret.size_bytes(), sig.ret.align_bytes()))
+            : 0;
+        emit_abi_call(sig.c_name, evaluated, sig.is_variadic, sig.ret, ret_slot);
+        return true;
+    }
+
+    void emit_abi_call(const std::string& c_name,
+                       const std::vector<std::pair<F1uxType, int64_t>>& args,
+                       bool is_variadic,
+                       const F1uxType& ret_type,
+                       int64_t agg_ret_slot) {
+        static const char* kSysVInt64[]  = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+        static const char* kWin64Int64[] = {"rcx", "rdx", "r8",  "r9"};
+
+        if (abi_ == TargetABI::WindowsX64) {
+            const bool hidden_ret = uses_hidden_sret(ret_type);
+            int slot = hidden_ret ? 1 : 0;
+            if (hidden_ret) {
+                body_os_ << "    lea rcx, [rbp - " << agg_ret_slot << "]\n";
+            }
+
+            for (const auto& [t, off] : args) {
+                if (slot < 4) {
+                    if (t.is_float()) {
+                        const std::string xmm = "xmm" + std::to_string(slot);
+                        if (t.kind == TypeKind::F32) {
+                            body_os_ << "    movss " << xmm << ", dword ptr [rbp - " << off << "]\n";
+                        } else {
+                            body_os_ << "    movsd " << xmm << ", qword ptr [rbp - " << off << "]\n";
+                        }
+                        if (is_variadic) {
+                            body_os_ << "    movq " << kWin64Int64[slot] << ", " << xmm << "\n";
+                        }
+                    } else if (win64_pass_by_ref(t)) {
+                        body_os_ << "    lea " << kWin64Int64[slot] << ", [rbp - " << off << "]\n";
+                    } else {
+                        body_os_ << "    mov " << kWin64Int64[slot] << ", qword ptr [rbp - " << off << "]\n";
+                    }
+                } else {
+                    const int64_t stack_disp = 32 + (slot - 4) * 8;
+                    max_out_stack_args_ = std::max(max_out_stack_args_, stack_disp + 8);
+                    if (win64_pass_by_ref(t)) {
+                        body_os_ << "    lea rax, [rbp - " << off << "]\n";
+                        body_os_ << "    mov qword ptr [rsp + " << stack_disp << "], rax\n";
+                    } else {
+                        body_os_ << "    mov rax, qword ptr [rbp - " << off << "]\n";
+                        body_os_ << "    mov qword ptr [rsp + " << stack_disp << "], rax\n";
+                    }
+                }
+                ++slot;
+            }
+            body_os_ << "    call " << mangle_sym(c_name) << "\n";
+            if (!hidden_ret && ret_type.kind == TypeKind::Vec2) {
+                body_os_ << "    mov qword ptr [rbp - " << agg_ret_slot << "], rax\n";
+            }
+            return;
+        }
+
+        int int_idx = 0;
+        int xmm_idx = 0;
+        int stk_idx = 0;
+        for (const auto& [t, off] : args) {
+            if (t.is_float()) {
+                if (xmm_idx < 8) {
+                    const std::string xmm = "xmm" + std::to_string(xmm_idx++);
+                    if (t.kind == TypeKind::F32) {
+                        body_os_ << "    movss " << xmm << ", dword ptr [rbp - " << off << "]\n";
+                    } else {
+                        body_os_ << "    movsd " << xmm << ", qword ptr [rbp - " << off << "]\n";
+                    }
+                } else {
+                    const int64_t disp = (stk_idx++) * 8;
+                    max_out_stack_args_ = std::max(max_out_stack_args_, disp + 8);
+                    body_os_ << "    mov rax, qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << disp << "], rax\n";
+                }
+            } else if (t.kind == TypeKind::Str || t.kind == TypeKind::Slice) {
+                if (int_idx + 1 < 6) {
+                    body_os_ << "    mov " << kSysVInt64[int_idx++] << ", qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    mov " << kSysVInt64[int_idx++] << ", qword ptr [rbp - " << (off - 8) << "]\n";
+                } else {
+                    const int64_t disp = stk_idx * 8;
+                    stk_idx += 2;
+                    max_out_stack_args_ = std::max(max_out_stack_args_, disp + 16);
+                    body_os_ << "    mov rax, qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << disp << "], rax\n";
+                    body_os_ << "    mov rax, qword ptr [rbp - " << (off - 8) << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << (disp + 8) << "], rax\n";
+                }
+            } else if (t.kind == TypeKind::Vec2) {
+                if (xmm_idx < 8) {
+                    body_os_ << "    movq xmm" << xmm_idx++ << ", qword ptr [rbp - " << off << "]\n";
+                } else {
+                    const int64_t disp = (stk_idx++) * 8;
+                    max_out_stack_args_ = std::max(max_out_stack_args_, disp + 8);
+                    body_os_ << "    mov rax, qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << disp << "], rax\n";
+                }
+            } else if (t.kind == TypeKind::Vec3 || t.kind == TypeKind::Vec4) {
+                if (xmm_idx + 1 < 8) {
+                    body_os_ << "    movq xmm" << xmm_idx++ << ", qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    movq xmm" << xmm_idx++ << ", qword ptr [rbp - " << (off - 8) << "]\n";
+                } else {
+                    const int64_t disp = stk_idx * 8;
+                    stk_idx += 2;
+                    max_out_stack_args_ = std::max(max_out_stack_args_, disp + 16);
+                    body_os_ << "    mov rax, qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << disp << "], rax\n";
+                    body_os_ << "    mov rax, qword ptr [rbp - " << (off - 8) << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << (disp + 8) << "], rax\n";
+                }
+            } else {
+                if (int_idx < 6) {
+                    body_os_ << "    mov " << kSysVInt64[int_idx++] << ", qword ptr [rbp - " << off << "]\n";
+                } else {
+                    const int64_t disp = (stk_idx++) * 8;
+                    max_out_stack_args_ = std::max(max_out_stack_args_, disp + 8);
+                    body_os_ << "    mov rax, qword ptr [rbp - " << off << "]\n";
+                    body_os_ << "    mov qword ptr [rsp + " << disp << "], rax\n";
+                }
+            }
+        }
+        if (is_variadic) {
+            if (opts_.kernel_mode) {
+                body_os_ << "    xor eax, eax\n";
+            } else {
+                body_os_ << "    mov al, " << std::min(8, xmm_idx) << "\n";
+            }
+        }
+        body_os_ << "    call " << mangle_sym(c_name) << "\n";
+
+        if (ret_type.kind == TypeKind::Str || ret_type.kind == TypeKind::Slice) {
+            body_os_ << "    mov qword ptr [rbp - " << agg_ret_slot << "], rax\n";
+            body_os_ << "    mov qword ptr [rbp - " << (agg_ret_slot - 8) << "], rdx\n";
+        } else if (ret_type.kind == TypeKind::Vec2) {
+            body_os_ << "    movq qword ptr [rbp - " << agg_ret_slot << "], xmm0\n";
+        } else if (ret_type.kind == TypeKind::Vec3 || ret_type.kind == TypeKind::Vec4) {
+            body_os_ << "    movq qword ptr [rbp - " << agg_ret_slot << "], xmm0\n";
+            body_os_ << "    movq qword ptr [rbp - " << (agg_ret_slot - 8) << "], xmm1\n";
+        }
+    }
+
+    void emit_rodata_section(std::ostringstream& full) const {
+        if (!str_lits_.empty()) {
+            if (abi_ == TargetABI::MacosSysV) {
+                full << "\n.section __TEXT,__cstring,cstring_literals\n";
+            } else if (abi_ == TargetABI::WindowsX64) {
+                full << "\n.section .rdata,\"dr\"\n";
+            } else {
+                full << "\n.section .rodata\n";
+            }
+            for (const auto& s : str_lits_) {
+                full << s.label << ":\n    .asciz \"";
+                for (unsigned char c : s.value) {
+                    if (c == '\\')      full << "\\\\";
+                    else if (c == '"')  full << "\\\"";
+                    else if (c == '\n') full << "\\n";
+                    else if (c == '\r') full << "\\r";
+                    else if (c == '\t') full << "\\t";
+                    else if (c < 32 || c >= 127) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\%03o", c);
+                        full << buf;
+                    } else {
+                        full << static_cast<char>(c);
+                    }
+                }
+                full << "\"\n";
+            }
+        }
+
+        if (!float_lits_.empty()) {
+            if (abi_ == TargetABI::MacosSysV) {
+                full << "\n.section __TEXT,__const\n";
+            } else if (abi_ == TargetABI::WindowsX64) {
+                full << "\n.section .rdata,\"dr\"\n";
+            } else {
+                full << "\n.section .rodata\n";
+            }
+            full << "    .balign 16\n";
+            for (const auto& fl : float_lits_) {
+                full << "    .balign 16\n";
+                full << fl.label << ":\n";
+                if (fl.is_f64) {
+                    full << "    .quad 0x" << std::hex << fl.bits << std::dec << "\n";
+                    full << "    .quad 0\n";
+                } else {
+                    full << "    .long 0x" << std::hex << static_cast<uint32_t>(fl.bits) << std::dec << "\n";
+                    full << "    .long 0, 0, 0\n";
+                }
+            }
+        }
+    }
+
+    void emit_global_data_sections(std::ostringstream& full) const {
+        for (const auto& c : mod_.constants) {
+            if (c.section_name.empty() && !c.is_exported && !c.is_mutable) {
+                continue;
+            }
+            const std::string sym = c.is_exported ? c.name : mangle_sym(c.name);
+            if (!c.section_name.empty()) {
+                if (abi_ == TargetABI::LinuxSysV) {
+                    full << "\n    .section " << c.section_name
+                         << (c.is_mutable ? ",\"aw\",@progbits\n" : ",\"a\",@progbits\n");
+                } else {
+                    full << "\n    .section " << c.section_name << "\n";
+                }
+            } else if (c.is_mutable) {
+                full << "\n    .data\n";
+            } else {
+                full << (abi_ == TargetABI::WindowsX64 ? "\n    .section .rdata,\"dr\"\n" : "\n    .section .rodata\n");
+            }
+            if (c.is_exported) {
+                full << "    .globl " << sym << "\n";
+            }
+            full << sym << ":\n";
+            if (c.value && c.value->kind == Expr::Kind::StrLit) {
+                full << "    .asciz \"";
+                for (unsigned char ch : c.value->str_val) {
+                    if (ch == '\\')      full << "\\\\";
+                    else if (ch == '"')  full << "\\\"";
+                    else if (ch == '\n') full << "\\n";
+                    else if (ch == '\r') full << "\\r";
+                    else if (ch == '\t') full << "\\t";
+                    else                 full << static_cast<char>(ch);
+                }
+                full << "\"\n";
+            } else {
+                const int64_t sz = c.has_explicit_type ? c.type.size_bytes() : 8;
+                const int64_t iv = (c.value && c.value->kind == Expr::Kind::IntLit) ? c.value->int_val
+                                 : ((c.value && c.value->kind == Expr::Kind::BoolLit) ? (c.value->bool_val ? 1 : 0) : 0);
+                if (sz == 1)      full << "    .byte " << iv << "\n";
+                else if (sz == 2) full << "    .word " << iv << "\n";
+                else if (sz == 4) full << "    .long " << iv << "\n";
+                else              full << "    .quad " << iv << "\n";
+            }
+        }
+    }
+
+    void emit_text_header(std::ostringstream& full) const {
+        if (abi_ == TargetABI::MacosSysV) {
+            full << "\n.section __TEXT,__text,regular,pure_instructions\n";
+        } else {
+            full << "\n.text\n";
+        }
+    }
+};
+
+bool executable_on_path(const std::string& exe_name) {
+#if defined(_WIN32)
+    const std::string cmd = "where " + exe_name + " >nul 2>nul";
+#else
+    const std::string cmd = "command -v " + exe_name + " >/dev/null 2>&1";
+#endif
+    return std::system(cmd.c_str()) == 0;
+}
+
+int run_shell(const std::string& cmd) {
+#if defined(_WIN32)
+    const std::string wrapped = "\"" + cmd + "\"";
+    return std::system(wrapped.c_str());
+#else
+    return std::system(cmd.c_str());
+#endif
+}
+
+} // namespace
+
+bool Codegen::parse_file(const std::string& path,
+                         const std::vector<std::string>& include_dirs,
+                         ModuleAST& out_module,
+                         std::string& out_error) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        out_error = "Cannot open source file: " + path;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    out_module.name = fs::path(path).stem().string();
+    return parse_source(ss.str(), path, include_dirs, out_module, out_error);
+}
+
+bool Codegen::parse_source(const std::string& source,
+                           const std::string& filename,
+                           const std::vector<std::string>& include_dirs,
+                           ModuleAST& out_module,
+                           std::string& out_error) {
+    std::vector<Token> tokens;
+    if (!lex_source(source, tokens, out_error)) {
+        out_error = filename + ": " + out_error;
+        return false;
+    }
+    std::unordered_set<std::string> visited;
+    std::error_code ec;
+    const auto canon = fs::weakly_canonical(filename, ec);
+    if (!ec) {
+        visited.insert(canon.string());
+    }
+    Parser parser(std::move(tokens), filename, include_dirs, visited);
+    return parser.parse_module(out_module, out_error);
+}
+
+bool Codegen::emit_assembly(const ModuleAST& module,
+                            const CodegenOptions& opts,
+                            std::string& out_asm,
+                            std::string& out_error) {
+    X64Emitter emitter(module, opts);
+    return emitter.emit(out_asm, out_error);
+}
+
+bool Codegen::assemble_object(const std::string& asm_path,
+                              const std::string& obj_path,
+                              const CodegenOptions& opts,
+                              std::string& out_error) {
+    const std::string driver = find_cross_toolchain(opts.compiler_driver);
+    if (driver.empty()) {
+        out_error = "No assembler/toolchain found on PATH (expected 'zig' or 'clang')";
+        return false;
+    }
+
+    std::ostringstream cmd;
+    if (driver == "zig" || fs::path(driver).stem() == "zig") {
+        cmd << "\"" << driver << "\" cc -target " << zig_target_triple(opts.target)
+            << " -c \"" << asm_path << "\" -o \"" << obj_path << "\"";
+    } else {
+        cmd << "\"" << driver << "\" -target " << clang_target_triple(opts.target)
+            << " -c \"" << asm_path << "\" -o \"" << obj_path << "\"";
+    }
+
+    const int rc = run_shell(cmd.str());
+    if (rc != 0) {
+        out_error = "Object assembly failed (exit " + std::to_string(rc) + "): " + cmd.str();
+        return false;
+    }
+    return true;
+}
+
+bool Codegen::package_f1xlib(const std::string& obj_path,
+                             const std::string& f1xlib_path,
+                             const CodegenOptions& opts,
+                             std::string& out_error) {
+    const std::string driver = find_cross_toolchain(opts.compiler_driver);
+    std::ostringstream cmd;
+    if (driver == "zig" || fs::path(driver).stem() == "zig") {
+        cmd << "\"" << driver << "\" ar rcs \"" << f1xlib_path << "\" \"" << obj_path << "\"";
+    } else if (executable_on_path("llvm-ar")) {
+        cmd << "llvm-ar rcs \"" << f1xlib_path << "\" \"" << obj_path << "\"";
+    } else if (executable_on_path("ar")) {
+        cmd << "ar rcs \"" << f1xlib_path << "\" \"" << obj_path << "\"";
+    } else {
+        out_error = "No archiver (zig ar / llvm-ar / ar) found to package .f1xlib";
+        return false;
+    }
+
+    std::error_code ec;
+    fs::remove(f1xlib_path, ec);
+    const int rc = run_shell(cmd.str());
+    if (rc != 0) {
+        out_error = "Failed to package .f1xlib (exit " + std::to_string(rc) + ")";
+        return false;
+    }
+    return true;
+}
+
+TargetABI Codegen::abi_for_target(TargetPlatform target) {
+    switch (target) {
+        case TargetPlatform::LinuxX64:   return TargetABI::LinuxSysV;
+        case TargetPlatform::WindowsX64: return TargetABI::WindowsX64;
+        case TargetPlatform::MacosX64:   return TargetABI::MacosSysV;
+    }
+    return TargetABI::LinuxSysV;
+}
+
+std::string Codegen::zig_target_triple(TargetPlatform target) {
+    switch (target) {
+        case TargetPlatform::LinuxX64:   return "x86_64-linux-gnu";
+        case TargetPlatform::WindowsX64: return "x86_64-windows-gnu";
+        case TargetPlatform::MacosX64:   return "x86_64-macos";
+    }
+    return "x86_64-linux-gnu";
+}
+
+std::string Codegen::clang_target_triple(TargetPlatform target) {
+    switch (target) {
+        case TargetPlatform::LinuxX64:   return "x86_64-pc-linux-gnu";
+        case TargetPlatform::WindowsX64: return "x86_64-w64-mingw32";
+        case TargetPlatform::MacosX64:   return "x86_64-apple-darwin";
+    }
+    return "x86_64-pc-linux-gnu";
+}
+
+std::string Codegen::object_extension(TargetPlatform target) {
+    return (target == TargetPlatform::WindowsX64) ? ".obj" : ".o";
+}
+
+std::string Codegen::executable_extension(TargetPlatform target) {
+    return (target == TargetPlatform::WindowsX64) ? ".exe" : "";
+}
+
+std::string Codegen::find_cross_toolchain(const std::string& preferred) {
+    if (!preferred.empty()) {
+        return preferred;
+    }
+    if (executable_on_path("zig"))     return "zig";
+    if (executable_on_path("clang++")) return "clang++";
+    if (executable_on_path("clang"))   return "clang";
+    if (executable_on_path("g++"))     return "g++";
+    return "";
+}
+
+} // namespace f1ux

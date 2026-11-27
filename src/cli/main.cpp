@@ -489,7 +489,7 @@ void print_usage() {
               << "  f1ux new <name>                                Create a new project\n"
               << "  f1ux build [--target <os-arch>] [--release]    Build project from project.f1xproj\n"
               << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib] [--project <path>]\n"
-              << "  f1ux run   [--target <os-arch>] [--release]    Build and run executable\n"
+              << "  f1ux run   [<file.f1x>] [--target <os-arch>] [--release]    Build and run project or file\n"
               << "  f1ux compile <file.f1x> [-o <out>] [--target <os-arch>] [--release]\n"
               << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib]\n"
               << "  f1ux check   <file.f1x>                        Type-check and validate code\n"
@@ -520,6 +520,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "build" || cmd == "run") {
         std::string proj_path = "project.f1xproj";
+        std::string single_file;
         std::string target_override;
         bool release       = false;
         bool build_lib     = false;
@@ -552,6 +553,8 @@ int main(int argc, char** argv) {
                 freestanding = true;
             } else if (arg == "-nostdlib") {
                 link_nostdlib = true;
+            } else if (!arg.empty() && arg[0] != '-' && single_file.empty()) {
+                single_file = arg;
             } else {
                 std::cerr << "Unknown option: " << arg << "\n";
                 return 1;
@@ -560,7 +563,14 @@ int main(int argc, char** argv) {
 
         f1ux::F1uxProjectConfig cfg;
         std::string err;
-        if (!f1ux::load_f1xproj(proj_path, cfg, err)) {
+        if (!single_file.empty()) {
+            const fs::path input_path(single_file);
+            cfg.target    = f1ux::host_default_target();
+            cfg.opt_level = 2;
+            cfg.root_dir  = input_path.parent_path().empty() ? "." : input_path.parent_path().string();
+            cfg.entry     = input_path.filename().string();
+            cfg.name      = input_path.stem().string();
+        } else if (!f1ux::load_f1xproj(proj_path, cfg, err)) {
             std::cerr << "Error: " << err << "\n";
             return 1;
         }

@@ -1,0 +1,8 @@
+# EXPECT_OUT: 5 25 0.6 0.8 1
+import math
+fn main() -> i32:
+    let a = vec3(3.0_f32, 4.0_f32, 0.0_f32)
+    let n = math.normalize(a)
+    let c = math.cross(vec3(1.0_f32, 0.0_f32, 0.0_f32), vec3(0.0_f32, 1.0_f32, 0.0_f32))
+    print(math.length(a), math.dot(a, a), n.x, n.y, c.z)
+    return 0

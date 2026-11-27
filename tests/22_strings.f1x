@@ -1,0 +1,11 @@
+# EXPECT_OUT: true true 42 3.5 3
+import strings
+import mem
+fn main() -> i32:
+    let ar = mem.arena_create(4096)
+    let s: str = "  hello,world,f1ux  "
+    let t = strings.trim(s)
+    let parts = strings.split(t, ",", ar)
+    print(strings.contains(t, "world"), strings.starts_with(t, "hello"), strings.parse_i64("42"), strings.parse_f32("3.5"), parts.len)
+    ar.destroy()
+    return 0

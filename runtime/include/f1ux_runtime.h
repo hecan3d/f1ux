@@ -443,6 +443,44 @@ F1UX_API F1uxStr   f1ux_read_entire_file(const char* path, F1uxArena* arena);
 F1UX_API bool      f1ux_write_entire_file(const char* path, const void* data, int64_t size_bytes);
 F1UX_API void      f1ux_free_file_str(F1uxStr s);
 
+/* ============================================================================
+ * 6. rt_thread, rt_net, rt_strings, rt_os (v1.1 Stdlib)
+ * ============================================================================ */
+
+typedef struct F1uxSlice {
+    void*   data;
+    int64_t len;
+} F1uxSlice;
+
+typedef void (*F1uxThreadFn)(void* arg);
+
+F1UX_API void*     f1ux_thread_spawn(F1uxThreadFn fn, void* arg);
+F1UX_API void      f1ux_thread_join(void* thread);
+F1UX_API int32_t   f1ux_thread_cpu_count(void);
+F1UX_API void      f1ux_thread_sleep_ms(int32_t ms);
+F1UX_API void*     f1ux_mutex_create(void);
+F1UX_API void      f1ux_mutex_lock(void* mutex);
+F1UX_API void      f1ux_mutex_unlock(void* mutex);
+F1UX_API void      f1ux_mutex_destroy(void* mutex);
+
+F1UX_API int64_t   f1ux_net_tcp_connect(const char* host, int32_t port);
+F1UX_API int64_t   f1ux_net_tcp_listen(int32_t port);
+F1UX_API int64_t   f1ux_net_tcp_accept(int64_t server);
+F1UX_API int32_t   f1ux_net_send(int64_t sock, const void* data, int64_t len);
+F1UX_API int32_t   f1ux_net_recv(int64_t sock, void* buf, int64_t len);
+F1UX_API void      f1ux_net_close(int64_t sock);
+
+F1UX_API bool      f1ux_str_contains(F1uxStr s, F1uxStr sub);
+F1UX_API bool      f1ux_str_starts_with(F1uxStr s, F1uxStr prefix);
+F1UX_API F1uxStr   f1ux_str_trim(F1uxStr s);
+F1UX_API F1uxSlice f1ux_str_split(F1uxStr s, F1uxStr delim, F1uxArena* arena);
+F1UX_API int64_t   f1ux_str_parse_i64(F1uxStr s);
+F1UX_API float     f1ux_str_parse_f32(F1uxStr s);
+
+F1UX_API F1uxSlice f1ux_os_args(void);
+F1UX_API F1uxStr   f1ux_os_env(const char* name);
+F1UX_API void      f1ux_os_exit(int32_t code);
+
 /* Запуск внешней команды (shell). Возвращает код возврата. */
 F1UX_API int32_t   f1ux_run_command(const char* command);
 /* То же, но без всплывающего консольного окна (Windows: CREATE_NO_WINDOW) */

@@ -55,6 +55,10 @@ if(F1UX_BUILD_RUNTIME)
         runtime/src/rt_ml.cpp
         runtime/src/rt_gfx.cpp
         runtime/src/rt_io.cpp
+        runtime/src/rt_thread.cpp
+        runtime/src/rt_net.cpp
+        runtime/src/rt_strings.cpp
+        runtime/src/rt_os.cpp
     )
     add_library(F1ux::runtime ALIAS f1ux_runtime)
 
@@ -107,6 +111,7 @@ if(F1UX_BUILD_RUNTIME)
             gdi32
             shell32
             ole32
+            ws2_32
         )
     elseif(APPLE)
         include(FetchContent)

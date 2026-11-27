@@ -1,0 +1,7 @@
+# EXPECT_OUT: rdtsc: true
+fn main() -> i32:
+    let lo: u32 = 0_u32
+    let hi: u32 = 0_u32
+    asm("rdtsc" : "=a"(lo), "=d"(hi))
+    print("rdtsc:", lo != 0_u32 or hi != 0_u32)
+    return 0

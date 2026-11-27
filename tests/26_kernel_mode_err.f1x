@@ -1,0 +1,4 @@
+# FLAGS: --kernel-mode
+# EXPECT_FAIL: KernelModeError
+fn bad() -> f32:
+    return 1.0_f32

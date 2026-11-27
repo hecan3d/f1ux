@@ -1,0 +1,7 @@
+# EXPECT_FAIL: Error[E002]
+import ml
+fn main() -> i32:
+    let a = ml.zeros([16, 64])
+    let b = ml.zeros([32, 10])
+    let c = a @ b
+    return 0

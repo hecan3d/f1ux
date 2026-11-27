@@ -1,0 +1,9 @@
+# EXPECT_OUT: 42.5 16
+import mem
+fn main() -> i32:
+    let ar = mem.arena_create(4096)
+    let buf = ar.alloc[f32](4)
+    buf[0] = 42.5_f32
+    print(buf[0], ar.used())
+    ar.destroy()
+    return 0

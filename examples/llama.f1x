@@ -1,0 +1,78 @@
+# F1ux v1.1 Mini-Transformer (LLaMA-style) Inference Benchmark
+import ml
+import math
+import mem
+import thread
+
+const DIM: i64 = 16
+const HIDDEN: i64 = 32
+const HALF_DIM: i64 = 8
+
+fn build_rope_cos() -> arr[f32, 8]:
+    let t: arr[f32, 8] = [0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32]
+    for i in 0..8:
+        let freq: f64 = 1.0 / (10000.0 ** ((i as f64) / 8.0))
+        t[i] = math.cos(freq) as f32
+    return t
+
+fn build_rope_sin() -> arr[f32, 8]:
+    let t: arr[f32, 8] = [0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32]
+    for i in 0..8:
+        let freq: f64 = 1.0 / (10000.0 ** ((i as f64) / 8.0))
+        t[i] = math.sin(freq) as f32
+    return t
+
+const ROPE_COS: arr[f32, 8] = build_rope_cos()
+const ROPE_SIN: arr[f32, 8] = build_rope_sin()
+
+struct LlamaWeights:
+    wq: tensor[f32, 16, 16]
+    wk: tensor[f32, 16, 16]
+    wv: tensor[f32, 16, 16]
+    wo: tensor[f32, 16, 16]
+    w1: tensor[f32, 16, 32]
+    w2: tensor[f32, 32, 16]
+    w3: tensor[f32, 16, 32]
+
+fn worker_head(arg: ptr[u8]):
+    let cnt = arg as ptr[i64]
+    atomic_add(cnt, 1)
+
+fn rmsnorm_stub(x: tensor[f32, 4, 16]) -> tensor[f32, 4, 16]:
+    let w = ml.zeros([16, 16])
+    return x @ w
+
+fn main() -> i32:
+    let arena = mem.arena_create(65536)
+    defer arena.destroy()
+
+    let w = LlamaWeights(
+        wq = ml.randn([16, 16]),
+        wk = ml.randn([16, 16]),
+        wv = ml.randn([16, 16]),
+        wo = ml.randn([16, 16]),
+        w1 = ml.randn([16, 32]),
+        w2 = ml.randn([32, 16]),
+        w3 = ml.randn([16, 32])
+    )
+
+    let x = ml.randn([4, 16])
+    let x_norm = rmsnorm_stub(x)
+
+    # Attention projections (Q, K, V -> O)
+    let q = x_norm @ w.wq
+    let k = x_norm @ w.wk
+    let v = x_norm @ w.wv
+    let attn_out = v @ w.wo
+
+    # SwiGLU FFN: (x @ W1) -> (h @ W2)
+    let gate = attn_out @ w.w1
+    let ffn_out = gate @ w.w2
+
+    let done_heads: i64 = 0
+    let th = thread.spawn(worker_head, &done_heads as ptr[u8])
+    thread.join(th)
+
+    print("RoPE[0..2]:", ROPE_COS[0], ROPE_SIN[0], "heads_done:", done_heads)
+    print("LLaMA FFN out:", ffn_out)
+    return 0

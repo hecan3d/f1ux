@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cli/f1xproj.hpp"
+#include "frontend/diagnostic.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -32,7 +33,8 @@ enum class TypeKind {
     Tensor,
     Struct,
     Array,
-    Slice
+    Slice,
+    Enum
 };
 
 struct F1uxType {
@@ -83,6 +85,8 @@ struct Expr {
 
     Kind     kind = Kind::IntLit;
     int      line = 1;
+    int      col  = 1;
+    int      len  = 1;
     F1uxType inferred_type;
 
     int64_t                            int_val    = 0;
@@ -111,11 +115,30 @@ struct Stmt {
         Break,
         Continue,
         Pass,
-        Return
+        Return,
+        Match,
+        Defer,
+        InlineAsm
+    };
+
+    struct MatchArm {
+        std::string                        variant_name;
+        bool                               is_wildcard = false;
+        std::vector<std::string>           bindings;
+        std::vector<std::unique_ptr<Stmt>> body;
+        int                                line = 1;
+        int                                col  = 1;
+    };
+
+    struct AsmOperand {
+        std::string           constraint;
+        std::string           var_name;
+        std::unique_ptr<Expr> expr;
     };
 
     Kind     kind = Kind::ExprStmt;
     int      line = 1;
+    int      col  = 1;
 
     std::string                        var_name;
     F1uxType                           var_type;
@@ -129,6 +152,11 @@ struct Stmt {
     bool                               range_inclusive = false;
     std::vector<std::unique_ptr<Stmt>> body;
     std::vector<std::unique_ptr<Stmt>> else_body;
+    std::vector<MatchArm>              match_arms;
+    std::string                        asm_template;
+    std::vector<AsmOperand>            asm_outputs;
+    std::vector<AsmOperand>            asm_inputs;
+    std::vector<std::string>           asm_clobbers;
 };
 
 struct ConstDecl {
@@ -178,10 +206,28 @@ struct StructDecl {
     int                      line        = 1;
 };
 
+struct EnumVariant {
+    std::string              name;
+    int32_t                  tag = 0;
+    std::vector<StructField> fields;
+};
+
+struct EnumDecl {
+    std::string              name;
+    std::vector<EnumVariant> variants;
+    int64_t                  payload_offset = 4;
+    int64_t                  size_bytes     = 8;
+    int64_t                  align_bytes    = 4;
+    int                      line           = 1;
+};
+
 struct ModuleAST {
-    std::string              name = "main";
-    std::vector<ConstDecl>   constants;
+    std::string                        name = "main";
+    std::string                        filename;
+    std::shared_ptr<DiagnosticEngine>  diag;
+    std::vector<ConstDecl>             constants;
     std::vector<StructDecl>  structs;
+    std::vector<EnumDecl>    enums;
     std::vector<FnDecl>      functions;
     std::vector<std::string> linked_libs;
     std::vector<std::string> imported_files;

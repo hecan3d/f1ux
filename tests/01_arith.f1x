@@ -1,0 +1,4 @@
+# EXPECT_OUT: 1024 7 1
+fn main() -> i32:
+    print(2 ** 10, 1 + 2 * 3, 10 % 3)
+    return 0

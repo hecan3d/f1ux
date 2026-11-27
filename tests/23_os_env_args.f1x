@@ -1,0 +1,7 @@
+# EXPECT_OUT: args_ok=true env_ok=true
+import os
+fn main() -> i32:
+    let args = os.args()
+    let p = os.env("PATH")
+    print_raw("args_ok=", args.len >= 1, " env_ok=", p.len > 0)
+    return 0

@@ -1,0 +1,8 @@
+# EXPECT_OUT: simd=avx2+fma
+import ml
+fn main() -> i32:
+    let a = ml.zeros([2, 3])
+    let b = ml.randn([3, 2])
+    let c = a @ b
+    print(c)
+    return 0

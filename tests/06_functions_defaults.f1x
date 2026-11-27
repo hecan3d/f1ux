@@ -1,0 +1,8 @@
+# EXPECT_OUT: 128 64 true 0.25 1
+inline fn fast_clamp(x: f32, lo: f32, hi: f32) -> f32:
+    return clamp(x, lo, hi)
+fn layer(in_f: i32, out_f: i32 = 64, bias: bool = true, drop: f32 = 0.1_f32):
+    print(in_f, out_f, bias, drop, fast_clamp(1.5_f32, 0.0_f32, 1.0_f32))
+fn main() -> i32:
+    layer(128, drop = 0.25_f32)
+    return 0

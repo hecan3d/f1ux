@@ -1,0 +1,18 @@
+# EXPECT_OUT: 65 true quit
+enum Ev:
+    Quit
+    Key(code: i32, rep: bool)
+fn main() -> i32:
+    let e1 = Ev.Key(65, true)
+    let e2 = Ev.Quit
+    match e1:
+        Key(c, r):
+            print_raw(c, " ", r, " ")
+        _:
+            pass
+    match e2:
+        Quit:
+            print("quit")
+        Key(c, r):
+            pass
+    return 0

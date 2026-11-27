@@ -1,0 +1,10 @@
+# EXPECT_OUT: ok
+fn main() -> i32:
+    let x = 5
+    if x < 0:
+        pass
+    elif x == 5:
+        print("ok")
+    else:
+        pass
+    return 0

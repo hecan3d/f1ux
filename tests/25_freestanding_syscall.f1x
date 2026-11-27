@@ -1,0 +1,9 @@
+# FLAGS: --kernel-mode -nostdlib
+# EXPECT_OUT: sys_ok
+@export
+@section(".modinfo")
+const __mod_info: str = "license=GPL"
+@export
+fn _start():
+    syscall(1, 1, cstr("sys_ok\n"), 7)
+    syscall(60, 0)

@@ -1,0 +1,16 @@
+# EXPECT_OUT: exists=true
+# EXPECT_OUT: len=8
+import io
+import mem
+fn main() -> i32:
+    let ar = mem.arena_create(4096)
+    let msg: str = "hello_io"
+    let sl: slice[u8] = msg.data[0..8]
+    io.write_file("/tmp/f1ux_io_test.txt", sl)
+    let ex = io.file_exists("/tmp/f1ux_io_test.txt")
+    let rd = io.read_file("/tmp/f1ux_io_test.txt", ar)
+    print_raw("exists=", ex)
+    print("")
+    print_raw("len=", rd.len)
+    ar.destroy()
+    return 0

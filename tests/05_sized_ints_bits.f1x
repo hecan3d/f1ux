@@ -1,0 +1,8 @@
+# EXPECT_OUT: 255 1000000 245 240
+fn main() -> i32:
+    let b: u8 = 0xFF_u8
+    let w: u32 = 1_000_000_u32
+    let bits: u32 = ((0x0F_u32 << 4) | 0x05_u32) & 0xFF_u32
+    let inv: u8 = ~0x0F_u8
+    print(b, w, bits, inv)
+    return 0

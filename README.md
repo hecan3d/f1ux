@@ -42,3 +42,13 @@ Designed for AI inference/training engines, real-time 3D graphics, and bare-meta
 ```python
 fn main():
     print("Hello, F1ux!")
+```
+
+---
+
+## What's New in v1.1 (Systems, Concurrency & Tooling)
+- **Diagnostics (`DiagnosticEngine`):** `Error[E001] at file:line:col` with source line & `^^^^^` caret highlighting, plus compile-time tensor shape checks (`Error[E002]`).
+- **Language Features:** Tagged `enum` + exhaustive `match` (`Error[E003]`), scope-bound `defer` (LIFO cleanup), GNU-style inline `asm(...)`, and `comptime const` evaluation into `.rodata`.
+- **Atomics & Kernel Mode:** `atomic_load`, `atomic_store`, `atomic_add` (`LOCK XADD`), `atomic_cas` (`LOCK CMPXCHG`), `syscall(...)`, `@export`/`@no_mangle`, `@section("...")`, `--freestanding`, `--kernel-mode`.
+- **Stdlib v1.1:** `thread` (`spawn`, `join`, `cpu_count`, `sleep_ms`, `mutex_*`), `io` (`read_file`, `write_file`, `file_exists`), `net` (`tcp_connect`, `tcp_listen`, `tcp_accept`, `send`, `recv`, `close`), `strings` (`contains`, `starts_with`, `trim`, `split`, `parse_i64`, `parse_f32`), `os` (`args`, `env`, `exit`).
+- **Tooling & Examples:** `f1ux check <file.f1x>`, `f1ux bench <file.f1x>` (`-O3`, AVX2, 100 runs `MIN/AVG/MAX`), `tests/run_all.py` (26 autonomous tests), and `examples/llama.f1x`.

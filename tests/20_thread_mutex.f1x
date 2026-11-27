@@ -1,0 +1,14 @@
+# EXPECT_OUT: sum=2000 cpus_ok=true
+import thread
+fn worker(p: ptr[u8]):
+    let cnt = p as ptr[i64]
+    for i in 0..1000:
+        atomic_add(cnt, 1)
+fn main() -> i32:
+    let sum: i64 = 0
+    let t1 = thread.spawn(worker, &sum as ptr[u8])
+    let t2 = thread.spawn(worker, &sum as ptr[u8])
+    thread.join(t1)
+    thread.join(t2)
+    print_raw("sum=", sum, " cpus_ok=", thread.cpu_count() >= 1)
+    return 0

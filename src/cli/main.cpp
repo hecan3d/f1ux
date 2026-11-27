@@ -2,6 +2,7 @@
 #include "cli/f1xproj.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -185,6 +186,7 @@ void append_platform_runtime_libs(std::ostringstream& cmd,
         if (with_gfx) {
             cmd << " -ld3d11 -ldxgi -luser32 -lgdi32 -lshell32 -lole32";
         }
+        cmd << " -lws2_32 -lshell32";
     } else if (target == f1ux::TargetPlatform::MacosX64) {
         if (with_gfx) {
 #ifdef F1UX_RUNTIME_LIB_DIR
@@ -489,7 +491,9 @@ void print_usage() {
               << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib] [--project <path>]\n"
               << "  f1ux run   [--target <os-arch>] [--release]    Build and run executable\n"
               << "  f1ux compile <file.f1x> [-o <out>] [--target <os-arch>] [--release]\n"
-              << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib]\n";
+              << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib]\n"
+              << "  f1ux check   <file.f1x>                        Type-check and validate code\n"
+              << "  f1ux bench   <file.f1x>                        Compile (-O3, AVX2) and benchmark (100 runs)\n";
 }
 
 } // namespace
@@ -663,6 +667,81 @@ int main(int argc, char** argv) {
                 std::cerr << "Warning: could not copy output to " << explicit_out << ": " << ec.message() << "\n";
             }
         }
+        return 0;
+    }
+
+    if (cmd == "check") {
+        if (argc < 3) {
+            std::cerr << "Usage: f1ux check <file.f1x>\n";
+            return 1;
+        }
+        const fs::path input_path(argv[2]);
+        std::vector<std::string> include_dirs;
+        include_dirs.push_back(input_path.parent_path().empty() ? "." : input_path.parent_path().string());
+        f1ux::Codegen codegen;
+        f1ux::ModuleAST mod;
+        std::string err;
+        if (!codegen.parse_file(input_path.string(), include_dirs, mod, err)) {
+            std::cerr << "Parse error: " << err << "\n";
+            return 1;
+        }
+        f1ux::CodegenOptions opts;
+        opts.target = f1ux::host_default_target();
+        opts.opt_level = 2;
+        std::string asm_text;
+        if (!codegen.emit_assembly(mod, opts, asm_text, err)) {
+            std::cerr << "Codegen error: " << err << "\n";
+            return 1;
+        }
+        std::cout << "Check OK: " << input_path.string() << "\n";
+        return 0;
+    }
+
+    if (cmd == "bench") {
+        if (argc < 3) {
+            std::cerr << "Usage: f1ux bench <file.f1x>\n";
+            return 1;
+        }
+        const fs::path input_path(argv[2]);
+        f1ux::F1uxProjectConfig cfg;
+        cfg.target    = f1ux::host_default_target();
+        cfg.opt_level = 3;
+        cfg.simd      = f1ux::SimdMode::Avx2;
+        cfg.root_dir  = input_path.parent_path().empty() ? "." : input_path.parent_path().string();
+        cfg.entry     = input_path.filename().string();
+        cfg.name      = input_path.stem().string() + "_bench";
+
+        fs::path exe_path;
+        if (!build_project_internal(cfg, false, false, false, exe_path)) {
+            return 1;
+        }
+        const std::string run_cmd = "\"" + fs::absolute(exe_path).string() + "\" > "
+#if defined(_WIN32)
+            "NUL 2>&1";
+#else
+            "/dev/null 2>&1";
+#endif
+        if (exec_command(run_cmd) != 0) {
+            std::cerr << "Warmup failed\n";
+            return 1;
+        }
+        constexpr int kRuns = 100;
+        double min_us = 1e18, max_us = 0.0, sum_us = 0.0;
+        for (int i = 0; i < kRuns; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int rc = exec_command(run_cmd);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (rc != 0) {
+                std::cerr << "Benchmark run " << i << " failed\n";
+                return 1;
+            }
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+            min_us = std::min(min_us, us);
+            max_us = std::max(max_us, us);
+            sum_us += us;
+        }
+        std::cout << "Bench (" << kRuns << " runs, -O3 AVX2) [" << input_path.filename().string() << "]: "
+                  << "MIN = " << min_us << " us | AVG = " << (sum_us / kRuns) << " us | MAX = " << max_us << " us\n";
         return 0;
     }
 

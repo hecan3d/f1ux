@@ -1,0 +1,10 @@
+# EXPECT_OUT: 3
+fn main() -> i32:
+    let x: i64 = 10
+    x += 5
+    x -= 3
+    x *= 4
+    x /= 6
+    x %= 5
+    print(x)
+    return 0

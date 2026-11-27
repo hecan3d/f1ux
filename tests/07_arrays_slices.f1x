@@ -1,0 +1,10 @@
+# EXPECT_OUT: 5 3 20 40 12
+fn scale(s: slice[f32], k: f32):
+    for i in 0..s.len:
+        s[i] *= k
+fn main() -> i32:
+    let a: arr[f32, 5] = [1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32, 5.0_f32]
+    let sub: slice[f32] = a[1..4]
+    scale(sub, 10.0_f32)
+    print(a.len, sub.len, a[1], a[3], sizeof[vec3]())
+    return 0

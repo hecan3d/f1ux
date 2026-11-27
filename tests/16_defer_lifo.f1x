@@ -1,0 +1,13 @@
+# EXPECT_OUT: inner_defer
+# EXPECT_OUT: outer_defer
+# EXPECT_OUT: ret=6
+fn foo(x: i32) -> i32:
+    defer print("outer_defer")
+    if x > 0:
+        defer print("inner_defer")
+        return x + 1
+    return 0
+fn main() -> i32:
+    let r = foo(5)
+    print_raw("ret=", r)
+    return 0

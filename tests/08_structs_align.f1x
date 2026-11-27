@@ -1,0 +1,16 @@
+# EXPECT_OUT: 3.5 6 150
+@align(32)
+struct Particle:
+    x: f32 = 1.0_f32
+    y: f32 = 2.0_f32
+struct Unit:
+    hp: i32 = 100
+fn heal(u: ptr[Unit], d: i32):
+    u.hp += d
+fn main() -> i32:
+    let p = Particle(x = 3.5_f32)
+    p.y += 4.0_f32
+    let u = Unit()
+    heal(&u, 50)
+    print(p.x, p.y, u.hp)
+    return 0

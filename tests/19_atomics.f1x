@@ -1,0 +1,8 @@
+# EXPECT_OUT: 10 42 true false
+fn main() -> i32:
+    let c: i64 = 10
+    let old = atomic_add(&c, 5)
+    let ok1 = atomic_cas(&c, 15, 42)
+    let ok2 = atomic_cas(&c, 15, 99)
+    print(old, atomic_load(&c), ok1, ok2)
+    return 0

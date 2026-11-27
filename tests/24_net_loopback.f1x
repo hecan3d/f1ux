@@ -1,0 +1,21 @@
+# EXPECT_OUT: recv=4
+import net
+import thread
+fn srv_fn(arg: ptr[u8]):
+    let srv = *(arg as ptr[i64])
+    let cli = net.tcp_accept(srv)
+    let buf: arr[u8, 16] = [0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8,0_u8]
+    let n = net.recv(cli, buf[0..16])
+    print_raw("recv=", n)
+    net.close(cli)
+fn main() -> i32:
+    let srv = net.tcp_listen(19876)
+    let t = thread.spawn(srv_fn, &srv as ptr[u8])
+    thread.sleep_ms(30)
+    let cli = net.tcp_connect("127.0.0.1", 19876)
+    let msg: str = "ping"
+    net.send(cli, msg.data[0..4])
+    net.close(cli)
+    thread.join(t)
+    net.close(srv)
+    return 0

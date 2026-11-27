@@ -1,0 +1,10 @@
+# EXPECT_FAIL: Error[E003]
+enum Ev:
+    Quit
+    Key(code: i32)
+fn main() -> i32:
+    let e = Ev.Quit
+    match e:
+        Quit:
+            pass
+    return 0

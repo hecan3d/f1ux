@@ -157,6 +157,17 @@ F1UX_API float       f1ux_tensor_get_2d(const F1uxTensor* tensor, int64_t row, i
 F1UX_API void        f1ux_tensor_set_2d(F1uxTensor* tensor, int64_t row, int64_t col, float value);
 F1UX_API void        f1ux_tensor_print(const F1uxTensor* tensor);
 
+typedef enum F1uxDevice {
+    F1UX_DEVICE_CPU  = 0,
+    F1UX_DEVICE_CUDA = 1,
+    F1UX_DEVICE_ROCM = 2
+} F1uxDevice;
+
+F1UX_API bool        f1ux_ml_has_cuda(void);
+F1UX_API bool        f1ux_ml_has_rocm(void);
+F1UX_API bool        f1ux_ml_set_device(const char* device_name);
+F1UX_API F1uxStr     f1ux_ml_device(void);
+
 /* ============================================================================
  * 4. rt_gfx: Sokol-окно, батч-рендерер 2D/UI, 3D-камера/меши и ввод
  * ============================================================================ */

@@ -11,6 +11,18 @@
 #include <limits>
 #include <mutex>
 
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#else
+    #include <dlfcn.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     #define F1UX_ARCH_X86 1
     #include <immintrin.h>
@@ -851,7 +863,237 @@ float vec_max_avx2(const float* a, int64_t n) {
 #endif
 
 void dispatch_matmul_2d(const float* A, const float* B, float* C,
+                        int64_t M, int64_t K, int64_t N);
+
+/* ============================================================================
+ * GPU Backend: Dynamic CUDA (nvcuda + cuBLAS) & ROCm (amdhip64 + rocBLAS)
+ * ============================================================================ */
+
+using DynLib = void*;
+
+DynLib dyn_open(const char* name) {
+#if defined(_WIN32)
+    return static_cast<DynLib>(LoadLibraryA(name));
+#else
+    return dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
+
+void* dyn_sym(DynLib lib, const char* name) {
+    if (!lib) return nullptr;
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+std::atomic<int> g_active_device{F1UX_DEVICE_CPU};
+std::mutex g_gpu_mutex;
+
+/* --- CUDA Driver + cuBLAS --- */
+struct CudaBackend {
+    bool initialized = false;
+    bool available   = false;
+    DynLib cuda_lib  = nullptr;
+    DynLib blas_lib  = nullptr;
+    void*  ctx       = nullptr;
+    void*  cublas_h  = nullptr;
+
+    int (*cuInit)(unsigned int) = nullptr;
+    int (*cuDeviceGetCount)(int*) = nullptr;
+    int (*cuDeviceGet)(int*, int) = nullptr;
+    int (*cuCtxCreate_v2)(void**, unsigned int, int) = nullptr;
+    int (*cuMemAlloc_v2)(uint64_t*, size_t) = nullptr;
+    int (*cuMemFree_v2)(uint64_t) = nullptr;
+    int (*cuMemcpyHtoD_v2)(uint64_t, const void*, size_t) = nullptr;
+    int (*cuMemcpyDtoH_v2)(void*, uint64_t, size_t) = nullptr;
+
+    int (*cublasCreate_v2)(void**) = nullptr;
+    int (*cublasSgemm_v2)(void*, int, int, int, int, int,
+                          const float*, const float*, int,
+                          const float*, int, const float*, float*, int) = nullptr;
+
+    void init_once() {
+        if (initialized) return;
+        initialized = true;
+#if defined(_WIN32)
+        cuda_lib = dyn_open("nvcuda.dll");
+        const char* blas_names[] = {"cublas64_12.dll", "cublas64_11.dll", "cublas64_10.dll"};
+#elif defined(__APPLE__)
+        cuda_lib = nullptr;
+        const char* blas_names[] = {nullptr};
+#else
+        cuda_lib = dyn_open("libcuda.so.1");
+        if (!cuda_lib) cuda_lib = dyn_open("libcuda.so");
+        const char* blas_names[] = {"libcublas.so.12", "libcublas.so.11", "libcublas.so"};
+#endif
+        if (!cuda_lib) return;
+        for (const char* bn : blas_names) {
+            if (!bn) continue;
+            blas_lib = dyn_open(bn);
+            if (blas_lib) break;
+        }
+        if (!blas_lib) return;
+
+        cuInit           = reinterpret_cast<decltype(cuInit)>(dyn_sym(cuda_lib, "cuInit"));
+        cuDeviceGetCount = reinterpret_cast<decltype(cuDeviceGetCount)>(dyn_sym(cuda_lib, "cuDeviceGetCount"));
+        cuDeviceGet      = reinterpret_cast<decltype(cuDeviceGet)>(dyn_sym(cuda_lib, "cuDeviceGet"));
+        cuCtxCreate_v2   = reinterpret_cast<decltype(cuCtxCreate_v2)>(dyn_sym(cuda_lib, "cuCtxCreate_v2"));
+        cuMemAlloc_v2    = reinterpret_cast<decltype(cuMemAlloc_v2)>(dyn_sym(cuda_lib, "cuMemAlloc_v2"));
+        cuMemFree_v2     = reinterpret_cast<decltype(cuMemFree_v2)>(dyn_sym(cuda_lib, "cuMemFree_v2"));
+        cuMemcpyHtoD_v2  = reinterpret_cast<decltype(cuMemcpyHtoD_v2)>(dyn_sym(cuda_lib, "cuMemcpyHtoD_v2"));
+        cuMemcpyDtoH_v2  = reinterpret_cast<decltype(cuMemcpyDtoH_v2)>(dyn_sym(cuda_lib, "cuMemcpyDtoH_v2"));
+        cublasCreate_v2  = reinterpret_cast<decltype(cublasCreate_v2)>(dyn_sym(blas_lib, "cublasCreate_v2"));
+        cublasSgemm_v2   = reinterpret_cast<decltype(cublasSgemm_v2)>(dyn_sym(blas_lib, "cublasSgemm_v2"));
+
+        if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuCtxCreate_v2 ||
+            !cuMemAlloc_v2 || !cuMemFree_v2 || !cuMemcpyHtoD_v2 || !cuMemcpyDtoH_v2 ||
+            !cublasCreate_v2 || !cublasSgemm_v2) {
+            return;
+        }
+        if (cuInit(0) != 0) return;
+        int count = 0;
+        if (cuDeviceGetCount(&count) != 0 || count <= 0) return;
+        int dev = 0;
+        if (cuDeviceGet(&dev, 0) != 0) return;
+        if (cuCtxCreate_v2(&ctx, 0, dev) != 0) return;
+        if (cublasCreate_v2(&cublas_h) != 0) return;
+        available = true;
+    }
+
+    bool matmul_2d(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available) return false;
+        const size_t szA = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
+        const size_t szB = static_cast<size_t>(K) * static_cast<size_t>(N) * sizeof(float);
+        const size_t szC = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+        uint64_t dA = 0, dB = 0, dC = 0;
+        if (cuMemAlloc_v2(&dA, szA) != 0) return false;
+        if (cuMemAlloc_v2(&dB, szB) != 0) { cuMemFree_v2(dA); return false; }
+        if (cuMemAlloc_v2(&dC, szC) != 0) { cuMemFree_v2(dA); cuMemFree_v2(dB); return false; }
+
+        bool ok = (cuMemcpyHtoD_v2(dA, A, szA) == 0) && (cuMemcpyHtoD_v2(dB, B, szB) == 0);
+        if (ok) {
+            const float alpha = 1.0f, beta = 0.0f;
+            ok = (cublasSgemm_v2(cublas_h, 0, 0,
+                                 static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+                                 &alpha,
+                                 reinterpret_cast<const float*>(dB), static_cast<int>(N),
+                                 reinterpret_cast<const float*>(dA), static_cast<int>(K),
+                                 &beta,
+                                 reinterpret_cast<float*>(dC), static_cast<int>(N)) == 0);
+        }
+        if (ok) {
+            ok = (cuMemcpyDtoH_v2(C, dC, szC) == 0);
+        }
+        cuMemFree_v2(dA);
+        cuMemFree_v2(dB);
+        cuMemFree_v2(dC);
+        return ok;
+    }
+};
+
+/* --- AMD ROCm (HIP + rocBLAS) --- */
+struct RocmBackend {
+    bool initialized = false;
+    bool available   = false;
+    DynLib hip_lib   = nullptr;
+    DynLib blas_lib  = nullptr;
+    void*  rocblas_h = nullptr;
+
+    int (*hipGetDeviceCount)(int*) = nullptr;
+    int (*hipSetDevice)(int) = nullptr;
+    int (*hipMalloc)(void**, size_t) = nullptr;
+    int (*hipFree)(void*) = nullptr;
+    int (*hipMemcpy)(void*, const void*, size_t, int) = nullptr;
+
+    int (*rocblas_create_handle)(void**) = nullptr;
+    int (*rocblas_sgemm)(void*, int, int, int, int, int,
+                         const float*, const float*, int,
+                         const float*, int, const float*, float*, int) = nullptr;
+
+    void init_once() {
+        if (initialized) return;
+        initialized = true;
+#if defined(_WIN32)
+        hip_lib  = dyn_open("amdhip64.dll");
+        blas_lib = dyn_open("rocblas.dll");
+#elif defined(__APPLE__)
+        hip_lib  = nullptr;
+        blas_lib = nullptr;
+#else
+        hip_lib  = dyn_open("libamdhip64.so");
+        blas_lib = dyn_open("librocblas.so");
+#endif
+        if (!hip_lib || !blas_lib) return;
+
+        hipGetDeviceCount     = reinterpret_cast<decltype(hipGetDeviceCount)>(dyn_sym(hip_lib, "hipGetDeviceCount"));
+        hipSetDevice          = reinterpret_cast<decltype(hipSetDevice)>(dyn_sym(hip_lib, "hipSetDevice"));
+        hipMalloc             = reinterpret_cast<decltype(hipMalloc)>(dyn_sym(hip_lib, "hipMalloc"));
+        hipFree               = reinterpret_cast<decltype(hipFree)>(dyn_sym(hip_lib, "hipFree"));
+        hipMemcpy             = reinterpret_cast<decltype(hipMemcpy)>(dyn_sym(hip_lib, "hipMemcpy"));
+        rocblas_create_handle = reinterpret_cast<decltype(rocblas_create_handle)>(dyn_sym(blas_lib, "rocblas_create_handle"));
+        rocblas_sgemm         = reinterpret_cast<decltype(rocblas_sgemm)>(dyn_sym(blas_lib, "rocblas_sgemm"));
+
+        if (!hipGetDeviceCount || !hipSetDevice || !hipMalloc || !hipFree || !hipMemcpy ||
+            !rocblas_create_handle || !rocblas_sgemm) {
+            return;
+        }
+        int count = 0;
+        if (hipGetDeviceCount(&count) != 0 || count <= 0) return;
+        if (hipSetDevice(0) != 0) return;
+        if (rocblas_create_handle(&rocblas_h) != 0) return;
+        available = true;
+    }
+
+    bool matmul_2d(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available) return false;
+        const size_t szA = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
+        const size_t szB = static_cast<size_t>(K) * static_cast<size_t>(N) * sizeof(float);
+        const size_t szC = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+        void *dA = nullptr, *dB = nullptr, *dC = nullptr;
+        if (hipMalloc(&dA, szA) != 0) return false;
+        if (hipMalloc(&dB, szB) != 0) { hipFree(dA); return false; }
+        if (hipMalloc(&dC, szC) != 0) { hipFree(dA); hipFree(dB); return false; }
+
+        /* hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2, rocblas_operation_none = 111 */
+        bool ok = (hipMemcpy(dA, A, szA, 1) == 0) && (hipMemcpy(dB, B, szB, 1) == 0);
+        if (ok) {
+            const float alpha = 1.0f, beta = 0.0f;
+            ok = (rocblas_sgemm(rocblas_h, 111, 111,
+                                static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+                                &alpha,
+                                static_cast<const float*>(dB), static_cast<int>(N),
+                                static_cast<const float*>(dA), static_cast<int>(K),
+                                &beta,
+                                static_cast<float*>(dC), static_cast<int>(N)) == 0);
+        }
+        if (ok) {
+            ok = (hipMemcpy(C, dC, szC, 2) == 0);
+        }
+        hipFree(dA);
+        hipFree(dB);
+        hipFree(dC);
+        return ok;
+    }
+};
+
+CudaBackend g_cuda;
+RocmBackend g_rocm;
+
+void dispatch_matmul_2d(const float* A, const float* B, float* C,
                         int64_t M, int64_t K, int64_t N) {
+    const int dev = g_active_device.load(std::memory_order_relaxed);
+    if (dev == F1UX_DEVICE_CUDA && g_cuda.matmul_2d(A, B, C, M, K, N)) {
+        return;
+    }
+    if (dev == F1UX_DEVICE_ROCM && g_rocm.matmul_2d(A, B, C, M, K, N)) {
+        return;
+    }
 #if F1UX_ARCH_X86
     const int tier = get_simd_tier();
     if (tier == kSimdAvx2Fma) {
@@ -1408,6 +1650,56 @@ void f1ux_tensor_print(const F1uxTensor* tensor) {
         std::printf(", ...");
     }
     std::printf("])\n");
+}
+
+bool f1ux_ml_has_cuda(void) {
+    std::lock_guard<std::mutex> lk(g_gpu_mutex);
+    g_cuda.init_once();
+    return g_cuda.available;
+}
+
+bool f1ux_ml_has_rocm(void) {
+    std::lock_guard<std::mutex> lk(g_gpu_mutex);
+    g_rocm.init_once();
+    return g_rocm.available;
+}
+
+bool f1ux_ml_set_device(const char* device_name) {
+    if (!device_name) return false;
+    if (std::strcmp(device_name, "cpu") == 0) {
+        g_active_device.store(F1UX_DEVICE_CPU, std::memory_order_relaxed);
+        return true;
+    }
+    if (std::strcmp(device_name, "cuda") == 0) {
+        if (!f1ux_ml_has_cuda()) return false;
+        g_active_device.store(F1UX_DEVICE_CUDA, std::memory_order_relaxed);
+        return true;
+    }
+    if (std::strcmp(device_name, "rocm") == 0) {
+        if (!f1ux_ml_has_rocm()) return false;
+        g_active_device.store(F1UX_DEVICE_ROCM, std::memory_order_relaxed);
+        return true;
+    }
+    if (std::strcmp(device_name, "auto") == 0) {
+        if (f1ux_ml_has_cuda()) {
+            g_active_device.store(F1UX_DEVICE_CUDA, std::memory_order_relaxed);
+            return true;
+        }
+        if (f1ux_ml_has_rocm()) {
+            g_active_device.store(F1UX_DEVICE_ROCM, std::memory_order_relaxed);
+            return true;
+        }
+        g_active_device.store(F1UX_DEVICE_CPU, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+F1uxStr f1ux_ml_device(void) {
+    const int dev = g_active_device.load(std::memory_order_relaxed);
+    if (dev == F1UX_DEVICE_CUDA) return {"cuda", 4};
+    if (dev == F1UX_DEVICE_ROCM) return {"rocm", 4};
+    return {"cpu", 3};
 }
 
 } // extern "C"

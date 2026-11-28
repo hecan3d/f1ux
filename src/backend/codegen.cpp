@@ -2553,6 +2553,10 @@ private:
         add("f1ux_tensor_get_2d",      {tns, i64, i64},   f32);
         add("f1ux_tensor_set_2d",      {tns, i64, i64, f32}, vd);
         add("f1ux_tensor_print",       {tns},             vd);
+        add("f1ux_ml_has_cuda",        {},                bl);
+        add("f1ux_ml_has_rocm",        {},                bl);
+        add("f1ux_ml_set_device",      {ptr},             bl);
+        add("f1ux_ml_device",          {},                st);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
@@ -2898,7 +2902,11 @@ private:
                         return e.inferred_type;
                     }
                     if (ns == "ml") {
-                        if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
+                        if (e.op == "has_cuda" || e.op == "has_rocm" || e.op == "set_device") {
+                            e.inferred_type = F1uxType::make(TypeKind::Bool);
+                        } else if (e.op == "device") {
+                            e.inferred_type = F1uxType::make(TypeKind::Str);
+                        } else if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
                             std::vector<int64_t> dims;
                             if (!e.args.empty() && e.args[0]->kind == Expr::Kind::ArrayLit) {
                                 for (const auto& d : e.args[0]->args) {
@@ -2906,7 +2914,7 @@ private:
                                 }
                             }
                             e.inferred_type = F1uxType::make_tensor(std::move(dims));
-                    } else {
+                        } else {
                             e.inferred_type = F1uxType::make(TypeKind::Void);
                         }
                         return e.inferred_type;
@@ -4881,6 +4889,28 @@ private:
                 if (!emit_store_expr_to_slot(*e.args[0], i64_t, s, err)) return false;
                 emit_abi_call("f1ux_arena_create", {{i64_t, s}}, false, ptr_t, 0);
                 return true;
+            }
+            if (ns == "ml") {
+                if (e.op == "has_cuda" && e.args.empty()) {
+                    emit_abi_call("f1ux_ml_has_cuda", {}, false, F1uxType::make(TypeKind::Bool), 0);
+                    return true;
+                }
+                if (e.op == "has_rocm" && e.args.empty()) {
+                    emit_abi_call("f1ux_ml_has_rocm", {}, false, F1uxType::make(TypeKind::Bool), 0);
+                    return true;
+                }
+                if (e.op == "set_device" && e.args.size() == 1) {
+                    const int64_t sp = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sp, err)) return false;
+                    emit_abi_call("f1ux_ml_set_device", {{ptr_t, sp}}, false, F1uxType::make(TypeKind::Bool), 0);
+                    return true;
+                }
+                if (e.op == "device" && e.args.empty()) {
+                    const F1uxType str_t = F1uxType::make(TypeKind::Str);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    emit_abi_call("f1ux_ml_device", {}, false, str_t, dst);
+                    return true;
+                }
             }
             if (ns == "ml" && (e.op == "zeros" || e.op == "randn") && !e.args.empty() &&
                 e.args[0]->kind == Expr::Kind::ArrayLit) {

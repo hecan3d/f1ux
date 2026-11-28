@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1863,6 +1864,35 @@ F1uxTensor* f1ux_rope_new(const F1uxTensor* x, int64_t pos, float theta) {
     return out;
 }
 
+F1uxTensor* f1ux_rope_neox_new(const F1uxTensor* x, int64_t pos, float theta) {
+    if (!is_valid_f32_tensor(x)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(x->ndim, x->shape);
+    if (!out) return nullptr;
+    const int64_t dim  = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (dim > 0) ? (x->numel / dim) : 0;
+    const int64_t half = dim / 2;
+    const double base  = (theta > 0.0f) ? static_cast<double>(theta) : 10000.0;
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* in_r  = x->data + r * dim;
+        float*       out_r = out->data + r * dim;
+        for (int64_t i = 0; i < half; ++i) {
+            const double freq = 1.0 / std::pow(base, (2.0 * static_cast<double>(i)) / static_cast<double>(dim));
+            const double ang  = static_cast<double>(pos) * freq;
+            const float  cs   = static_cast<float>(std::cos(ang));
+            const float  sn   = static_cast<float>(std::sin(ang));
+            const float  x0   = in_r[i];
+            const float  x1   = in_r[i + half];
+            out_r[i]          = x0 * cs - x1 * sn;
+            out_r[i + half]   = x0 * sn + x1 * cs;
+        }
+        if ((dim & 1) != 0) {
+            out_r[dim - 1] = in_r[dim - 1];
+        }
+    }
+    return out;
+}
+
 F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_id) {
     if (!is_valid_f32_tensor(table) || table->ndim != 2) return nullptr;
     const int64_t vocab = table->shape[0];
@@ -2418,27 +2448,46 @@ F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_
     if (!out) return nullptr;
     const auto* b_src = static_cast<const uint8_t*>(b_data);
 
-    for (int64_t m = 0; m < M; ++m) {
-        const float* a_row = a->data + m * K;
-        float* c_row = out->data + m * out_features;
-        for (int64_t n = 0; n < out_features; ++n) {
-            const uint8_t* b_row = b_src + n * row_bytes;
-            float sum = 0.0f;
-            for (int64_t b = 0; b < nb; ++b) {
-                const uint8_t* blk = b_row + b * 34;
-                uint16_t d_bits = 0;
-                std::memcpy(&d_bits, blk, 2);
-                const float d = f16_to_f32(d_bits);
-                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
-                const float* ap = a_row + b * 32;
-                float bsum = 0.0f;
-                for (int i = 0; i < 32; ++i) {
-                    bsum += ap[i] * static_cast<float>(qs[i]);
+    auto run_range = [&](int64_t n_start, int64_t n_end) {
+        for (int64_t m = 0; m < M; ++m) {
+            const float* a_row = a->data + m * K;
+            float* c_row = out->data + m * out_features;
+            for (int64_t n = n_start; n < n_end; ++n) {
+                const uint8_t* b_row = b_src + n * row_bytes;
+                float sum = 0.0f;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = b_row + b * 34;
+                    uint16_t d_bits = 0;
+                    std::memcpy(&d_bits, blk, 2);
+                    const float d = f16_to_f32(d_bits);
+                    const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                    const float* ap = a_row + b * 32;
+                    float bsum = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        bsum += ap[i] * static_cast<float>(qs[i]);
+                    }
+                    sum += d * bsum;
                 }
-                sum += d * bsum;
+                c_row[n] = sum;
             }
-            c_row[n] = sum;
         }
+    };
+
+    const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
+    const int64_t nt = (out_features >= 64 && hw > 1) ? std::min<int64_t>(hw, out_features) : 1;
+    if (nt <= 1) {
+        run_range(0, out_features);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nt - 1));
+        const int64_t chunk = (out_features + nt - 1) / nt;
+        for (int64_t t = 1; t < nt; ++t) {
+            const int64_t s = t * chunk;
+            const int64_t e = std::min<int64_t>(out_features, s + chunk);
+            if (s < e) workers.emplace_back(run_range, s, e);
+        }
+        run_range(0, std::min<int64_t>(out_features, chunk));
+        for (auto& w : workers) w.join();
     }
     return out;
 }
@@ -2470,48 +2519,204 @@ F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_
     if (!out) return nullptr;
     const auto* b_src = static_cast<const uint8_t*>(b_data);
 
-    for (int64_t m = 0; m < M; ++m) {
-        const float* a_row = a->data + m * K;
-        float* c_row = out->data + m * out_features;
-        for (int64_t n = 0; n < out_features; ++n) {
-            const uint8_t* b_row = b_src + n * row_bytes;
-            float sum = 0.0f;
-            for (int64_t b = 0; b < nb; ++b) {
-                const uint8_t* blk = b_row + b * 144;
-                uint16_t d_bits = 0, dmin_bits = 0;
-                std::memcpy(&d_bits, blk, 2);
-                std::memcpy(&dmin_bits, blk + 2, 2);
-                const float d    = f16_to_f32(d_bits);
-                const float dmin = f16_to_f32(dmin_bits);
-                const uint8_t* scales = blk + 4;
-                const uint8_t* qs     = blk + 16;
-                const float*   ap     = a_row + b * 256;
+    auto run_range = [&](int64_t n_start, int64_t n_end) {
+        for (int64_t m = 0; m < M; ++m) {
+            const float* a_row = a->data + m * K;
+            float* c_row = out->data + m * out_features;
+            for (int64_t n = n_start; n < n_end; ++n) {
+                const uint8_t* b_row = b_src + n * row_bytes;
+                float sum = 0.0f;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = b_row + b * 144;
+                    uint16_t d_bits = 0, dmin_bits = 0;
+                    std::memcpy(&d_bits, blk, 2);
+                    std::memcpy(&dmin_bits, blk + 2, 2);
+                    const float d    = f16_to_f32(d_bits);
+                    const float dmin = f16_to_f32(dmin_bits);
+                    const uint8_t* scales = blk + 4;
+                    const uint8_t* qs     = blk + 16;
+                    const float*   ap     = a_row + b * 256;
 
-                int is = 0;
-                for (int j = 0; j < 256; j += 64) {
-                    uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
-                    get_scale_min_k4(is + 0, scales, &sc1, &m1);
-                    get_scale_min_k4(is + 1, scales, &sc2, &m2);
-                    const float d1  = d * static_cast<float>(sc1);
-                    const float dm1 = dmin * static_cast<float>(m1);
-                    const float d2  = d * static_cast<float>(sc2);
-                    const float dm2 = dmin * static_cast<float>(m2);
-                    const uint8_t* q = qs + (j / 2);
-                    float s1 = 0.0f, s2 = 0.0f, a1_sum = 0.0f, a2_sum = 0.0f;
-                    for (int l = 0; l < 32; ++l) {
-                        const float av1 = ap[j + l];
-                        const float av2 = ap[j + l + 32];
-                        s1     += av1 * static_cast<float>(q[l] & 0x0F);
-                        a1_sum += av1;
-                        s2     += av2 * static_cast<float>(q[l] >> 4);
-                        a2_sum += av2;
+                    int is = 0;
+                    for (int j = 0; j < 256; j += 64) {
+                        uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+                        get_scale_min_k4(is + 0, scales, &sc1, &m1);
+                        get_scale_min_k4(is + 1, scales, &sc2, &m2);
+                        const float d1  = d * static_cast<float>(sc1);
+                        const float dm1 = dmin * static_cast<float>(m1);
+                        const float d2  = d * static_cast<float>(sc2);
+                        const float dm2 = dmin * static_cast<float>(m2);
+                        const uint8_t* q = qs + (j / 2);
+                        float s1 = 0.0f, s2 = 0.0f, a1_sum = 0.0f, a2_sum = 0.0f;
+                        for (int l = 0; l < 32; ++l) {
+                            const float av1 = ap[j + l];
+                            const float av2 = ap[j + l + 32];
+                            s1     += av1 * static_cast<float>(q[l] & 0x0F);
+                            a1_sum += av1;
+                            s2     += av2 * static_cast<float>(q[l] >> 4);
+                            a2_sum += av2;
+                        }
+                        sum += (d1 * s1 - dm1 * a1_sum) + (d2 * s2 - dm2 * a2_sum);
+                        is += 2;
                     }
-                    sum += (d1 * s1 - dm1 * a1_sum) + (d2 * s2 - dm2 * a2_sum);
-                    is += 2;
                 }
+                c_row[n] = sum;
             }
-            c_row[n] = sum;
         }
+    };
+
+    const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
+    const int64_t nt = (out_features >= 64 && hw > 1) ? std::min<int64_t>(hw, out_features) : 1;
+    if (nt <= 1) {
+        run_range(0, out_features);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nt - 1));
+        const int64_t chunk = (out_features + nt - 1) / nt;
+        for (int64_t t = 1; t < nt; ++t) {
+            const int64_t s = t * chunk;
+            const int64_t e = std::min<int64_t>(out_features, s + chunk);
+            if (s < e) workers.emplace_back(run_range, s, e);
+        }
+        run_range(0, std::min<int64_t>(out_features, chunk));
+        for (auto& w : workers) w.join();
+    }
+    return out;
+}
+
+/* ============================================================================
+ * Quantized Q6_K (210B / 256 elems: ql[128], qh[64], scales[16], d fp16)
+ * ============================================================================ */
+
+static void dequant_row_q6_k(const uint8_t* src, float* dst, int64_t k) {
+    const int64_t nb = k / 256;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + b * 210;
+        const uint8_t* ql  = blk;
+        const uint8_t* qh  = blk + 128;
+        const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, blk + 208, 2);
+        const float d = f16_to_f32(d_bits);
+
+        float* y = dst + b * 256;
+        for (int n = 0; n < 256; n += 128) {
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int8_t q1 = static_cast<int8_t>((ql[l + 0]  & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int8_t q3 = static_cast<int8_t>((ql[l + 0]  >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l + 0]  = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+                y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+                y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+                y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+            }
+            y  += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+}
+
+F1uxTensor* f1ux_dequant_q6_k(const void* data, int64_t byte_len, int64_t rows, int64_t cols) {
+    if (!data || rows <= 0 || cols <= 0 || (cols % 256) != 0) return nullptr;
+    const int64_t row_bytes = (cols / 256) * 210;
+    if (byte_len < rows * row_bytes) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create_2d(rows, cols);
+    if (!out) return nullptr;
+    const auto* src = static_cast<const uint8_t*>(data);
+    for (int64_t r = 0; r < rows; ++r) {
+        dequant_row_q6_k(src + r * row_bytes, out->data + r * cols, cols);
+    }
+    return out;
+}
+
+F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
+    if (!is_valid_f32_tensor(a) || a->ndim != 2 || !b_data || out_features <= 0) return nullptr;
+    const int64_t M = a->shape[0];
+    const int64_t K = a->shape[1];
+    if ((K % 256) != 0) return nullptr;
+    const int64_t nb = K / 256;
+    const int64_t row_bytes = nb * 210;
+    if (b_bytes < out_features * row_bytes) return nullptr;
+
+    const int dev = g_active_device.load(std::memory_order_relaxed);
+    if (dev == F1UX_DEVICE_CUDA || dev == F1UX_DEVICE_ROCM) {
+        F1uxTensor* b_f32 = f1ux_dequant_q6_k(b_data, b_bytes, out_features, K);
+        if (b_f32) {
+            F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);
+            f1ux_tensor_destroy(b_f32);
+            if (b_t) {
+                F1uxTensor* res = f1ux_matmul_new(a, b_t);
+                f1ux_tensor_destroy(b_t);
+                if (res) return res;
+            }
+        }
+    }
+
+    F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
+    if (!out) return nullptr;
+    const auto* b_src = static_cast<const uint8_t*>(b_data);
+
+    auto run_range = [&](int64_t n_start, int64_t n_end) {
+        for (int64_t m = 0; m < M; ++m) {
+            const float* a_row = a->data + m * K;
+            float* c_row = out->data + m * out_features;
+            for (int64_t n = n_start; n < n_end; ++n) {
+                const uint8_t* b_row = b_src + n * row_bytes;
+                float sum = 0.0f;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = b_row + b * 210;
+                    const uint8_t* ql  = blk;
+                    const uint8_t* qh  = blk + 128;
+                    const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
+                    uint16_t d_bits = 0;
+                    std::memcpy(&d_bits, blk + 208, 2);
+                    const float d = f16_to_f32(d_bits);
+                    const float* ap = a_row + b * 256;
+
+                    float bsum = 0.0f;
+                    for (int h = 0; h < 256; h += 128) {
+                        const float* ap_h = ap + h;
+                        for (int l = 0; l < 32; ++l) {
+                            const int is = l / 16;
+                            const int8_t q1 = static_cast<int8_t>((ql[l + 0]  & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                            const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                            const int8_t q3 = static_cast<int8_t>((ql[l + 0]  >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
+                            const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+                            bsum += ap_h[l + 0]  * static_cast<float>(sc[is + 0]) * static_cast<float>(q1)
+                                  + ap_h[l + 32] * static_cast<float>(sc[is + 2]) * static_cast<float>(q2)
+                                  + ap_h[l + 64] * static_cast<float>(sc[is + 4]) * static_cast<float>(q3)
+                                  + ap_h[l + 96] * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+                        }
+                        ql += 64;
+                        qh += 32;
+                        sc += 8;
+                    }
+                    sum += d * bsum;
+                }
+                c_row[n] = sum;
+            }
+        }
+    };
+
+    const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
+    const int64_t nt = (out_features >= 64 && hw > 1) ? std::min<int64_t>(hw, out_features) : 1;
+    if (nt <= 1) {
+        run_range(0, out_features);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nt - 1));
+        const int64_t chunk = (out_features + nt - 1) / nt;
+        for (int64_t t = 1; t < nt; ++t) {
+            const int64_t s = t * chunk;
+            const int64_t e = std::min<int64_t>(out_features, s + chunk);
+            if (s < e) workers.emplace_back(run_range, s, e);
+        }
+        run_range(0, std::min<int64_t>(out_features, chunk));
+        for (auto& w : workers) w.join();
     }
     return out;
 }

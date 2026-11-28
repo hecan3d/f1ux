@@ -2565,6 +2565,7 @@ private:
         add("f1ux_rms_norm_new",       {tns, tns, f32},   tns);
         add("f1ux_softmax_rows_new",   {tns},             tns);
         add("f1ux_rope_new",           {tns, i64, f32},   tns);
+        add("f1ux_rope_neox_new",      {tns, i64, f32},   tns);
         add("f1ux_embedding_new",      {tns, i64},        tns);
         add("f1ux_tensor_argmax",      {tns},             i64);
         add("f1ux_tensor_reshape_2d",  {tns, i64, i64},   tns);
@@ -2576,8 +2577,10 @@ private:
         add("f1ux_tokenizer_decode",   {ptr, i64},        st);
         add("f1ux_dequant_q8_0",       {ptr, i64, i64, i64}, tns);
         add("f1ux_dequant_q4_k",       {ptr, i64, i64, i64}, tns);
+        add("f1ux_dequant_q6_k",       {ptr, i64, i64, i64}, tns);
         add("f1ux_matmul_q8_0",        {tns, ptr, i64, i64}, tns);
         add("f1ux_matmul_q4_k",        {tns, ptr, i64, i64}, tns);
+        add("f1ux_matmul_q6_k",        {tns, ptr, i64, i64}, tns);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
@@ -2939,11 +2942,11 @@ private:
                             e.inferred_type = F1uxType::make(TypeKind::Void);
                         } else if (e.op == "add" || e.op == "mul" || e.op == "scale" ||
                                    e.op == "transpose" || e.op == "silu" || e.op == "rms_norm" ||
-                                   e.op == "softmax" || e.op == "rope" || e.op == "embedding" ||
+                                   e.op == "softmax" || e.op == "rope" || e.op == "rope_neox" || e.op == "embedding" ||
                                    e.op == "load_safetensors" || e.op == "attention_step" ||
                                    e.op == "reshape_2d" || e.op == "dequant_q8_0" ||
-                                   e.op == "dequant_q4_k" || e.op == "matmul_q8_0" ||
-                                   e.op == "matmul_q4_k") {
+                                   e.op == "dequant_q4_k" || e.op == "dequant_q6_k" ||
+                                   e.op == "matmul_q8_0" || e.op == "matmul_q4_k" || e.op == "matmul_q6_k") {
                             e.inferred_type = F1uxType::make_tensor({});
                         } else if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
                             std::vector<int64_t> dims;
@@ -4950,7 +4953,7 @@ private:
                     emit_abi_call("f1ux_ml_device", {}, false, str_t, dst);
                     return true;
                 }
-                if ((e.op == "dequant_q8_0" || e.op == "dequant_q4_k") && e.args.size() == 3) {
+                if ((e.op == "dequant_q8_0" || e.op == "dequant_q4_k" || e.op == "dequant_q6_k") && e.args.size() == 3) {
                     const F1uxType sl_t  = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
                     const F1uxType tns_t = F1uxType::make_tensor({});
                     const int64_t ss = alloc_stack(16, 8);
@@ -4963,12 +4966,15 @@ private:
                     if (!emit_store_expr_to_slot(*e.args[2], i64_t, sc, err)) return false;
                     body_os_ << "    mov rax, qword ptr [rbp - " << ss << "]\n    mov qword ptr [rbp - " << sd << "], rax\n";
                     body_os_ << "    mov rax, qword ptr [rbp - " << (ss - 8) << "]\n    mov qword ptr [rbp - " << sl << "], rax\n";
-                    emit_abi_call(e.op == "dequant_q8_0" ? "f1ux_dequant_q8_0" : "f1ux_dequant_q4_k",
+                    const char* fn_name = (e.op == "dequant_q8_0") ? "f1ux_dequant_q8_0"
+                                        : (e.op == "dequant_q4_k") ? "f1ux_dequant_q4_k"
+                                        : "f1ux_dequant_q6_k";
+                    emit_abi_call(fn_name,
                                   {{ptr_t, sd}, {i64_t, sl}, {i64_t, sr}, {i64_t, sc}},
                                   false, tns_t, 0);
                     return true;
                 }
-                if ((e.op == "matmul_q8_0" || e.op == "matmul_q4_k") && e.args.size() == 3) {
+                if ((e.op == "matmul_q8_0" || e.op == "matmul_q4_k" || e.op == "matmul_q6_k") && e.args.size() == 3) {
                     const F1uxType sl_t  = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
                     const F1uxType tns_t = F1uxType::make_tensor({});
                     const int64_t sa = alloc_stack(8, 8);
@@ -4981,14 +4987,17 @@ private:
                     if (!emit_store_expr_to_slot(*e.args[2], i64_t, so, err)) return false;
                     body_os_ << "    mov rax, qword ptr [rbp - " << ss << "]\n    mov qword ptr [rbp - " << sd << "], rax\n";
                     body_os_ << "    mov rax, qword ptr [rbp - " << (ss - 8) << "]\n    mov qword ptr [rbp - " << sl << "], rax\n";
-                    emit_abi_call(e.op == "matmul_q8_0" ? "f1ux_matmul_q8_0" : "f1ux_matmul_q4_k",
+                    const char* fn_name = (e.op == "matmul_q8_0") ? "f1ux_matmul_q8_0"
+                                        : (e.op == "matmul_q4_k") ? "f1ux_matmul_q4_k"
+                                        : "f1ux_matmul_q6_k";
+                    emit_abi_call(fn_name,
                                   {{tns_t, sa}, {ptr_t, sd}, {i64_t, sl}, {i64_t, so}},
                                   false, tns_t, 0);
                     return true;
                 }
                 if (e.op == "add" || e.op == "mul" || e.op == "scale" || e.op == "transpose" ||
                     e.op == "silu" || e.op == "rms_norm" || e.op == "softmax" ||
-                    e.op == "rope" || e.op == "embedding" || e.op == "argmax" ||
+                    e.op == "rope" || e.op == "rope_neox" || e.op == "embedding" || e.op == "argmax" ||
                     e.op == "load_safetensors" || e.op == "kv_cache_update" ||
                     e.op == "attention_step" || e.op == "tokenizer_load" ||
                     e.op == "tokenizer_encode" || e.op == "tokenizer_decode" ||
@@ -5001,6 +5010,7 @@ private:
                     else if (e.op == "rms_norm") e.str_val = "f1ux_rms_norm_new";
                     else if (e.op == "softmax") e.str_val = "f1ux_softmax_rows_new";
                     else if (e.op == "rope") e.str_val = "f1ux_rope_new";
+                    else if (e.op == "rope_neox") e.str_val = "f1ux_rope_neox_new";
                     else if (e.op == "embedding") e.str_val = "f1ux_embedding_new";
                     else if (e.op == "argmax") e.str_val = "f1ux_tensor_argmax";
                     else if (e.op == "reshape_2d") e.str_val = "f1ux_tensor_reshape_2d";

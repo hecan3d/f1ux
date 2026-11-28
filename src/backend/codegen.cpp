@@ -2684,6 +2684,7 @@ private:
         add("f1ux_io_is_dir",          {ptr},             bl);
         add("f1ux_io_remove",          {ptr},             bl);
         add("f1ux_io_remove_tree",     {ptr},             bl);
+        add("f1ux_io_remove_tree_in",  {ptr, ptr},        bl);
         add("f1ux_io_copy_file",       {ptr, ptr},        bl);
         add("f1ux_io_list_dir",        {ptr, ptr},        F1uxType::make_slice(st));
         add("f1ux_io_sha256",          {ptr, ptr},        st);
@@ -4874,8 +4875,8 @@ private:
                     return emit_call(e, agg_dest_off, err);
                 }
                 if (e.op == "mkdir" || e.op == "is_dir" || e.op == "remove" ||
-                    e.op == "remove_tree" || e.op == "copy_file" || e.op == "list_dir" ||
-                    e.op == "sha256") {
+                    e.op == "remove_tree" || e.op == "remove_tree_in" ||
+                    e.op == "copy_file" || e.op == "list_dir" || e.op == "sha256") {
                     e.str_val = "f1ux_io_" + e.op;
                     return emit_call(e, agg_dest_off, err);
                 }

@@ -1,8 +1,10 @@
 #include "f1ux_runtime.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -20,8 +22,10 @@ static void ensure_wsa() {
 }
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -255,37 +259,68 @@ bool winhttp_fetch(const char* url, std::string* out_body, FILE* out_file) {
 #else
     if (!url || !*url) { f1ux_set_last_error("net: empty URL"); return false; }
     for (const char* p = url; *p; ++p) {
-        if (*p == '"' || *p == '\'' || *p == '\n' || *p == '\r') {
-            f1ux_set_last_error("net: unsafe character in URL");
+        if (static_cast<unsigned char>(*p) < 0x20u) {
+            f1ux_set_last_error("net: control character in URL");
             return false;
         }
     }
-    std::string cmd = std::string("curl -fsSL \"") + url + "\"";
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) { f1ux_set_last_error("net: failed to invoke curl"); return false; }
+    int pipefd[2] = {-1, -1};
+    if (pipe(pipefd) != 0) { f1ux_set_last_error("net: pipe() failed"); return false; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        f1ux_set_last_error("net: fork() failed");
+        return false;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        const char* max_sz = out_body ? "16777216" : "268435456";
+        const char* argv[] = {
+            "curl", "-fsSL",
+            "--proto", "=https,http",
+            "--max-redirs", "5",
+            "--max-filesize", max_sz,
+            "--", url,
+            nullptr
+        };
+        execvp("curl", const_cast<char* const*>(argv));
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    close(pipefd[1]);
     if (out_body) out_body->clear();
     char buf[8192];
-    size_t n = 0;
+    ssize_t n = 0;
     size_t total = 0;
     bool ok = true;
-    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) {
-        total += n;
+    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        total += static_cast<size_t>(n);
         if (out_body) {
             if (total > kHttpGetMaxBytes) {
                 f1ux_set_last_error("net.http_get: response exceeds 16 MB limit (use net.download_file)");
                 ok = false;
                 break;
             }
-            out_body->append(buf, n);
+            out_body->append(buf, static_cast<size_t>(n));
         }
-        if (out_file && std::fwrite(buf, 1, n, out_file) != n) {
+        if (out_file && std::fwrite(buf, 1, static_cast<size_t>(n), out_file) != static_cast<size_t>(n)) {
             f1ux_set_last_error("net.download_file: disk write failed");
             ok = false;
             break;
         }
     }
-    if (pclose(pipe) != 0 && ok) {
-        f1ux_set_last_error("net: curl returned non-zero status");
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code == 127) {
+        f1ux_set_last_error("net: curl not found in PATH");
+        return false;
+    }
+    if (code != 0 && ok) {
+        f1ux_set_last_error("net: HTTP download failed (curl non-zero exit)");
         return false;
     }
     return ok;
@@ -314,17 +349,27 @@ bool f1ux_net_download_file(const char* url, const char* dest_path) {
         f1ux_set_last_error("net.download_file: empty URL or dest_path");
         return false;
     }
-    FILE* f = std::fopen(dest_path, "wb");
+    const std::string part_path = std::string(dest_path) + ".part";
+    FILE* f = std::fopen(part_path.c_str(), "wb");
     if (!f) {
-        f1ux_set_last_error("net.download_file: cannot open destination file");
+        f1ux_set_last_error("net.download_file: cannot open temp .part file");
         return false;
     }
     const bool ok = winhttp_fetch(url, nullptr, f);
+    const bool flush_ok = (std::fflush(f) == 0);
     std::fclose(f);
-    if (!ok) {
-        std::remove(dest_path);
+    if (!ok || !flush_ok) {
+        std::remove(part_path.c_str());
+        return false;
     }
-    return ok;
+    std::error_code ec;
+    std::filesystem::rename(std::filesystem::path(part_path), std::filesystem::path(dest_path), ec);
+    if (ec) {
+        std::remove(part_path.c_str());
+        f1ux_set_last_error(ec.message().c_str());
+        return false;
+    }
+    return true;
 }
 
 } // extern "C"

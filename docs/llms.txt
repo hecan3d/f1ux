@@ -75,7 +75,7 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
   - `io.read_file(path: str, arena: ptr[Arena]) -> slice[u8]`
   - `io.write_file(path: str, data: slice[u8]) -> bool`
   - `io.file_exists(path: str) -> bool`
-  - `io.mkdir(path: str) -> bool`, `io.is_dir(path: str) -> bool`, `io.remove(path: str) -> bool` (file/empty dir), `io.remove_tree(path: str) -> bool` (blocks `..` & root)
+  - `io.mkdir(path: str) -> bool`, `io.is_dir(path: str) -> bool`, `io.remove(path: str) -> bool` (file/empty dir), `io.remove_tree(rel_path: str) -> bool` (workspace-relative only), `io.remove_tree_in(root_dir: str, path: str) -> bool`
   - `io.copy_file(src: str, dst: str) -> bool`, `io.list_dir(path: str, arena: ptr[Arena]) -> slice[str]`, `io.sha256(path: str, arena: ptr[Arena]) -> str`, `io.last_error() -> str`
 
 ### `import math`
@@ -108,8 +108,8 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 - `thread.spawn(fn_ptr, arg: ptr[u8]) -> ptr[void]`, `thread.join(t)`, `thread.cpu_count() -> i32`, `thread.sleep_ms(ms: i32)`
 - `thread.mutex_create() -> ptr[void]`, `thread.mutex_lock(m)`, `thread.mutex_unlock(m)`, `thread.mutex_destroy(m)`
 - `net.tcp_connect(host: str, port: i32) -> i64`, `net.tcp_listen(port: i32) -> i64`, `net.tcp_accept(srv: i64) -> i64`, `net.send(sock, data: slice[u8]) -> i32`, `net.recv(sock, buf: slice[u8]) -> i32`, `net.close(sock)`
-- `net.http_get(url: str, arena: ptr[Arena]) -> str` (16 MB cap; Linux/macOS uses `curl`), `net.download_file(url: str, dest_path: str) -> bool` (streaming, no 16 MB cap), `net.last_error() -> str`
-- `archive.pack(src_dir: str, archive_path: str) -> bool`, `archive.extract(archive_path: str, dest_dir: str) -> bool` (blocks Zip Slip `..` & symlinks; uses system `tar`), `archive.last_error() -> str`
+- `net.http_get(url: str, arena: ptr[Arena]) -> str` (16 MB cap; Linux/macOS uses `curl` via `execvp`), `net.download_file(url: str, dest_path: str) -> bool` (atomic `.part` -> rename), `net.last_error() -> str`
+- `archive.pack(src_dir: str, archive_path: str) -> bool`, `archive.extract(archive_path: str, dest_dir: str) -> bool` (whitelist `-`/`d` only, blocks Zip Slip/symlinks/bombs; uses `tar` without shell), `archive.last_error() -> str`
 - `os.args() -> slice[str]`, `os.env(name: str) -> str`, `os.exit(code: i32)`
 
 ## 6. Canonical Example

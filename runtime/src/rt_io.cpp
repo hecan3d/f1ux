@@ -17,6 +17,10 @@
         #define NOMINMAX
     #endif
     #include <windows.h>
+#else
+    #include <cerrno>
+    #include <sys/wait.h>
+    #include <unistd.h>
 #endif
 
 struct F1uxFile {
@@ -446,6 +450,44 @@ bool f1ux_io_remove(const char* path) {
     return ok;
 }
 
+static bool path_is_strictly_inside(const std::filesystem::path& child,
+                                    const std::filesystem::path& parent) {
+    std::error_code ec;
+    const auto c_norm = std::filesystem::weakly_canonical(child, ec);
+    if (ec) return false;
+    const auto p_norm = std::filesystem::weakly_canonical(parent, ec);
+    if (ec) return false;
+    if (c_norm == p_norm) return false;
+    auto it_p = p_norm.begin();
+    auto it_c = c_norm.begin();
+    for (; it_p != p_norm.end(); ++it_p, ++it_c) {
+        if (it_c == c_norm.end() || *it_p != *it_c) return false;
+    }
+    return it_c != c_norm.end();
+}
+
+bool f1ux_io_remove_tree_in(const char* root_dir, const char* path) {
+    if (!root_dir || !*root_dir || !path || !*path) {
+        f1ux_set_last_error("io.remove_tree_in: empty path");
+        return false;
+    }
+    const std::string pstr(path);
+    if (pstr.find("..") != std::string::npos) {
+        f1ux_set_last_error("io.remove_tree_in: '..' is forbidden");
+        return false;
+    }
+    const std::filesystem::path root_p(root_dir);
+    const std::filesystem::path target_p(pstr);
+    if (!path_is_strictly_inside(target_p, root_p)) {
+        f1ux_set_last_error("io.remove_tree_in: target escapes root_dir");
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(target_p, ec);
+    if (ec) { f1ux_set_last_error(ec.message().c_str()); return false; }
+    return true;
+}
+
 bool f1ux_io_remove_tree(const char* path) {
     if (!path || !*path) { f1ux_set_last_error("io.remove_tree: empty path"); return false; }
     const std::string pstr(path);
@@ -453,22 +495,19 @@ bool f1ux_io_remove_tree(const char* path) {
         f1ux_set_last_error("io.remove_tree: '..' is forbidden");
         return false;
     }
-    std::filesystem::path p(pstr);
-    p = p.lexically_normal();
-    if (p.empty() || p == p.root_path() || p == "." || p == "/") {
-        f1ux_set_last_error("io.remove_tree: refusing to remove root or current dir");
-        return false;
-    }
-    int segments = 0;
-    for (const auto& part : p) {
-        if (!part.empty() && part != "/" && part != "\\" && part != p.root_name()) ++segments;
-    }
-    if (segments < 2) {
-        f1ux_set_last_error("io.remove_tree: path must have at least 2 segments (e.g. libs/pkg)");
+    const std::filesystem::path p(pstr);
+    if (p.is_absolute()) {
+        f1ux_set_last_error("io.remove_tree: absolute path refused (use io.remove_tree_in for explicit root)");
         return false;
     }
     std::error_code ec;
-    std::filesystem::remove_all(p, ec);
+    const auto cwd = std::filesystem::current_path(ec);
+    if (ec) { f1ux_set_last_error(ec.message().c_str()); return false; }
+    if (!path_is_strictly_inside(cwd / p, cwd)) {
+        f1ux_set_last_error("io.remove_tree: target escapes working directory");
+        return false;
+    }
+    std::filesystem::remove_all(cwd / p, ec);
     if (ec) { f1ux_set_last_error(ec.message().c_str()); return false; }
     return true;
 }
@@ -562,6 +601,9 @@ void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
 
 bool is_safe_archive_entry(const std::string& entry) {
     if (entry.empty()) return true;
+    for (unsigned char ch : entry) {
+        if (ch < 0x20u) return false;
+    }
     if (entry[0] == '/' || entry[0] == '\\' || entry[0] == '~') return false;
     if (entry.size() >= 2 && entry[1] == ':') return false;
     size_t start = 0;
@@ -572,6 +614,165 @@ bool is_safe_archive_entry(const std::string& entry) {
         if (seg == "..") return false;
         start = end + 1;
     }
+    return true;
+}
+
+/* Spawn subprocess directly WITHOUT shell (no cmd.exe / /bin/sh) */
+int run_process_argv(const std::vector<std::string>& args, std::string* out_stdout, bool* out_not_found) {
+    if (out_not_found) *out_not_found = false;
+    if (out_stdout) out_stdout->clear();
+    if (args.empty()) return -1;
+
+#if defined(_WIN32)
+    auto quote_win32 = [](const std::string& s) {
+        std::string r = "\"";
+        for (size_t i = 0; i < s.size(); ++i) {
+            size_t bs = 0;
+            while (i < s.size() && s[i] == '\\') { ++bs; ++i; }
+            if (i == s.size()) {
+                r.append(bs * 2, '\\');
+                break;
+            }
+            if (s[i] == '"') {
+                r.append(bs * 2 + 1, '\\');
+                r.push_back('"');
+            } else {
+                r.append(bs, '\\');
+                r.push_back(s[i]);
+            }
+        }
+        r.push_back('"');
+        return r;
+    };
+    std::string cmdline;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        cmdline += quote_win32(args[i]);
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (out_stdout) {
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOA si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESHOWWINDOW | (out_stdout ? STARTF_USESTDHANDLES : 0);
+    si.wShowWindow = SW_HIDE;
+    if (out_stdout) {
+        si.hStdOutput = hWrite;
+        si.hStdError  = hWrite;
+        si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+    }
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mut(cmdline.begin(), cmdline.end());
+    mut.push_back('\0');
+
+    const BOOL ok = CreateProcessA(nullptr, mut.data(), nullptr, nullptr,
+                                   out_stdout ? TRUE : FALSE, CREATE_NO_WINDOW,
+                                   nullptr, nullptr, &si, &pi);
+    if (hWrite) CloseHandle(hWrite);
+    if (!ok) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND && out_not_found) *out_not_found = true;
+        if (hRead) CloseHandle(hRead);
+        return -1;
+    }
+    if (out_stdout && hRead) {
+        char buf[4096];
+        DWORD rd = 0;
+        while (ReadFile(hRead, buf, sizeof(buf), &rd, nullptr) && rd > 0) {
+            out_stdout->append(buf, rd);
+        }
+        CloseHandle(hRead);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+#else
+    int pipefd[2] = {-1, -1};
+    if (out_stdout && pipe(pipefd) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
+        return -1;
+    }
+    if (pid == 0) {
+        if (out_stdout) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+        }
+        std::vector<char*> cargs;
+        cargs.reserve(args.size() + 1);
+        for (const auto& a : args) cargs.push_back(const_cast<char*>(a.c_str()));
+        cargs.push_back(nullptr);
+        execvp(cargs[0], cargs.data());
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    if (out_stdout) {
+        close(pipefd[1]);
+        char buf[4096];
+        ssize_t rd = 0;
+        while ((rd = read(pipefd[0], buf, sizeof(buf))) > 0) {
+            out_stdout->append(buf, static_cast<size_t>(rd));
+        }
+        close(pipefd[0]);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) {
+        const int code = WEXITSTATUS(status);
+        if (code == 127 && out_not_found) *out_not_found = true;
+        return code;
+    }
+    return -1;
+#endif
+}
+
+bool parse_tar_tv_size(const std::string& line, uint64_t& out_size) {
+    /* bsdtar/GNU tar -tvf columns: perms links owner/group size date time name */
+    size_t i = 0;
+    const size_t n = line.size();
+    for (int col = 0; col < 4; ++col) {
+        while (i < n && line[i] != ' ' && line[i] != '\t') ++i;
+        while (i < n && (line[i] == ' ' || line[i] == '\t')) ++i;
+        if (col == 1 && i < n && line.find("->", i) != std::string::npos) {
+            /* keep scanning */
+        }
+    }
+    /* In bsdtar/GNU tar: col 0=perms, 1=links, 2=owner, 3=group(or size if combined), check digits */
+    std::vector<std::string> toks;
+    size_t p = 0;
+    while (p < n && toks.size() < 6) {
+        while (p < n && (line[p] == ' ' || line[p] == '\t')) ++p;
+        if (p >= n) break;
+        size_t e = p;
+        while (e < n && line[e] != ' ' && line[e] != '\t') ++e;
+        toks.push_back(line.substr(p, e - p));
+        p = e;
+    }
+    auto is_num = [](const std::string& s) {
+        if (s.empty()) return false;
+        for (char c : s) if (c < '0' || c > '9') return false;
+        return true;
+    };
+    /* Size is typically token 2 (GNU owner/group) or token 4 (bsdtar: perms links owner group size) */
+    for (size_t idx : {size_t(4), size_t(3), size_t(2)}) {
+        if (idx < toks.size() && is_num(toks[idx])) {
+            out_size = std::strtoull(toks[idx].c_str(), nullptr, 10);
+            return true;
+        }
+    }
+    out_size = 0;
     return true;
 }
 
@@ -633,95 +834,88 @@ F1uxStr f1ux_io_sha256(const char* path, F1uxArena* arena) {
     return {hex, 64};
 }
 
-static bool has_unsafe_quote(const char* s) {
-    if (!s) return true;
-    for (const char* p = s; *p; ++p) {
-        if (*p == '"' || *p == '\n' || *p == '\r') return true;
-    }
-    return false;
-}
-
 bool f1ux_archive_extract(const char* archive_path, const char* dest_dir) {
     if (!archive_path || !*archive_path || !dest_dir || !*dest_dir) {
         f1ux_set_last_error("archive.extract: empty path");
         return false;
     }
-    if (has_unsafe_quote(archive_path) || has_unsafe_quote(dest_dir)) {
-        f1ux_set_last_error("archive.extract: unsafe character in path");
+
+    constexpr size_t   kMaxEntries          = 10000;
+    constexpr uint64_t kMaxUncompressedBytes = 256ULL * 1024ULL * 1024ULL; /* 256 MB bomb cap */
+
+    /* 1. Inspect archive with whitelist ('-' regular file or 'd' directory ONLY) */
+    std::string tv_out;
+    bool not_found = false;
+    if (run_process_argv({"tar", "-tvf", archive_path}, &tv_out, &not_found) != 0) {
+        f1ux_set_last_error(not_found ? "archive.extract: tar not found in PATH" : "archive.extract: failed to inspect archive");
         return false;
     }
 
-    /* Security check: inspect archive table of contents BEFORE extracting (block Zip Slip & symlinks) */
-    std::string list_cmd = std::string("tar -tvf \"") + archive_path + "\"";
-#if defined(_WIN32)
-    FILE* pipe = _popen(list_cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(list_cmd.c_str(), "r");
-#endif
-    if (!pipe) {
-        f1ux_set_last_error("archive.extract: failed to inspect archive");
-        return false;
-    }
-    char line[4096];
-    int entries_seen = 0;
-    while (std::fgets(line, sizeof(line), pipe)) {
-        std::string ln(line);
-        while (!ln.empty() && (ln.back() == '\n' || ln.back() == '\r')) ln.pop_back();
-        if (ln.empty()) continue;
-        ++entries_seen;
-        if (ln[0] == 'l' || ln[0] == 'h') {
-#if defined(_WIN32)
-            _pclose(pipe);
-#else
-            pclose(pipe);
-#endif
-            f1ux_set_last_error("archive.extract: symlinks/hardlinks are forbidden in archives");
-            return false;
+    size_t tv_lines = 0;
+    uint64_t total_bytes = 0;
+    {
+        size_t pos = 0;
+        while (pos < tv_out.size()) {
+            size_t end = tv_out.find('\n', pos);
+            if (end == std::string::npos) end = tv_out.size();
+            std::string ln = tv_out.substr(pos, end - pos);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            pos = end + 1;
+            if (ln.empty()) continue;
+
+            if (ln[0] != '-' && ln[0] != 'd') {
+                f1ux_set_last_error("archive.extract: only regular files (-) and directories (d) are allowed");
+                return false;
+            }
+            if (++tv_lines > kMaxEntries) {
+                f1ux_set_last_error("archive.extract: archive exceeds 10000 entry limit");
+                return false;
+            }
+            uint64_t sz = 0;
+            parse_tar_tv_size(ln, sz);
+            total_bytes += sz;
+            if (total_bytes > kMaxUncompressedBytes) {
+                f1ux_set_last_error("archive.extract: uncompressed size exceeds 256 MB limit");
+                return false;
+            }
         }
     }
-#if defined(_WIN32)
-    const int lrc = _pclose(pipe);
-#else
-    const int lrc = pclose(pipe);
-#endif
-    if (lrc != 0 || entries_seen == 0) {
-        f1ux_set_last_error("archive.extract: invalid or empty archive");
+    if (tv_lines == 0) {
+        f1ux_set_last_error("archive.extract: empty archive");
         return false;
     }
 
-    std::string names_cmd = std::string("tar -tf \"") + archive_path + "\"";
-#if defined(_WIN32)
-    FILE* npipe = _popen(names_cmd.c_str(), "r");
-#else
-    FILE* npipe = popen(names_cmd.c_str(), "r");
-#endif
-    if (!npipe) {
+    /* 2. Inspect raw names with tar -tf and verify line count matches & no Zip Slip */
+    std::string tf_out;
+    if (run_process_argv({"tar", "-tf", archive_path}, &tf_out, &not_found) != 0) {
         f1ux_set_last_error("archive.extract: failed to list archive entries");
         return false;
     }
-    while (std::fgets(line, sizeof(line), npipe)) {
-        std::string entry(line);
-        while (!entry.empty() && (entry.back() == '\n' || entry.back() == '\r')) entry.pop_back();
-        if (!is_safe_archive_entry(entry)) {
-#if defined(_WIN32)
-            _pclose(npipe);
-#else
-            pclose(npipe);
-#endif
-            f1ux_set_last_error(("archive.extract: Zip Slip path rejected: " + entry).c_str());
-            return false;
+    size_t tf_lines = 0;
+    {
+        size_t pos = 0;
+        while (pos < tf_out.size()) {
+            size_t end = tf_out.find('\n', pos);
+            if (end == std::string::npos) end = tf_out.size();
+            std::string entry = tf_out.substr(pos, end - pos);
+            if (!entry.empty() && entry.back() == '\r') entry.pop_back();
+            pos = end + 1;
+            if (entry.empty()) continue;
+            ++tf_lines;
+            if (!is_safe_archive_entry(entry)) {
+                f1ux_set_last_error(("archive.extract: Zip Slip path rejected: " + entry).c_str());
+                return false;
+            }
         }
     }
-#if defined(_WIN32)
-    _pclose(npipe);
-#else
-    pclose(npipe);
-#endif
+    if (tf_lines != tv_lines) {
+        f1ux_set_last_error("archive.extract: entry count mismatch (possible newline in filename)");
+        return false;
+    }
 
     if (!f1ux_io_mkdir(dest_dir)) return false;
-    std::string cmd = std::string("tar --no-same-owner -xf \"") + archive_path + "\" -C \"" + dest_dir + "\"";
-    if (f1ux_run_command_quiet(cmd.c_str()) != 0) {
-        f1ux_set_last_error("archive.extract: tar extraction failed");
+    if (run_process_argv({"tar", "--no-same-owner", "-xf", archive_path, "-C", dest_dir}, nullptr, &not_found) != 0) {
+        f1ux_set_last_error(not_found ? "archive.extract: tar not found in PATH" : "archive.extract: tar extraction failed");
         return false;
     }
     return true;
@@ -732,20 +926,17 @@ bool f1ux_archive_pack(const char* src_dir, const char* archive_path) {
         f1ux_set_last_error("archive.pack: empty path");
         return false;
     }
-    if (has_unsafe_quote(src_dir) || has_unsafe_quote(archive_path)) {
-        f1ux_set_last_error("archive.pack: unsafe character in path");
-        return false;
-    }
     const std::string ap(archive_path);
-    std::string cmd;
+    bool not_found = false;
+    int rc = -1;
     if ((ap.size() >= 7 && ap.substr(ap.size() - 7) == ".tar.gz") ||
         (ap.size() >= 4 && ap.substr(ap.size() - 4) == ".tgz")) {
-        cmd = std::string("tar -czf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
+        rc = run_process_argv({"tar", "-czf", archive_path, "-C", src_dir, "."}, nullptr, &not_found);
     } else {
-        cmd = std::string("tar -a -cf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
+        rc = run_process_argv({"tar", "-a", "-cf", archive_path, "-C", src_dir, "."}, nullptr, &not_found);
     }
-    if (f1ux_run_command_quiet(cmd.c_str()) != 0) {
-        f1ux_set_last_error("archive.pack: tar packing failed");
+    if (rc != 0) {
+        f1ux_set_last_error(not_found ? "archive.pack: tar not found in PATH" : "archive.pack: tar packing failed");
         return false;
     }
     return true;

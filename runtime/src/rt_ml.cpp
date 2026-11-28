@@ -10,6 +10,8 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #if defined(_WIN32)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -1700,6 +1702,331 @@ F1uxStr f1ux_ml_device(void) {
     if (dev == F1UX_DEVICE_CUDA) return {"cuda", 4};
     if (dev == F1UX_DEVICE_ROCM) return {"rocm", 4};
     return {"cpu", 3};
+}
+
+/* ============================================================================
+ * Transformer / LLM primitives & .safetensors loader
+ * ============================================================================ */
+
+F1uxTensor* f1ux_tensor_add_new(const F1uxTensor* a, const F1uxTensor* b) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (!out) return nullptr;
+    if (a->numel == b->numel) {
+        dispatch_vec_add(a->data, b->data, out->data, a->numel);
+        return out;
+    }
+    /* Row broadcast: [M, N] + [1, N] or [M, N] + [N] */
+    if (a->ndim == 2 && (b->numel == a->shape[1])) {
+        const int64_t rows = a->shape[0];
+        const int64_t cols = a->shape[1];
+        for (int64_t r = 0; r < rows; ++r) {
+            dispatch_vec_add(a->data + r * cols, b->data, out->data + r * cols, cols);
+        }
+        return out;
+    }
+    f1ux_tensor_destroy(out);
+    return nullptr;
+}
+
+F1uxTensor* f1ux_tensor_mul_new(const F1uxTensor* a, const F1uxTensor* b) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (!out) return nullptr;
+    if (a->numel == b->numel) {
+        for (int64_t i = 0; i < a->numel; ++i) {
+            out->data[i] = a->data[i] * b->data[i];
+        }
+        return out;
+    }
+    if (a->ndim == 2 && b->numel == a->shape[1]) {
+        const int64_t rows = a->shape[0];
+        const int64_t cols = a->shape[1];
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < cols; ++c) {
+                out->data[r * cols + c] = a->data[r * cols + c] * b->data[c];
+            }
+        }
+        return out;
+    }
+    f1ux_tensor_destroy(out);
+    return nullptr;
+}
+
+F1uxTensor* f1ux_tensor_scale_new(const F1uxTensor* a, float scale) {
+    if (!is_valid_f32_tensor(a)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (!out) return nullptr;
+    dispatch_vec_scale(a->data, scale, out->data, a->numel);
+    return out;
+}
+
+F1uxTensor* f1ux_tensor_transpose_new(const F1uxTensor* a) {
+    if (!is_valid_f32_tensor(a) || a->ndim != 2) return nullptr;
+    const int64_t M = a->shape[0];
+    const int64_t N = a->shape[1];
+    F1uxTensor* out = f1ux_tensor_create_2d(N, M);
+    if (!out) return nullptr;
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = 0; c < N; ++c) {
+            out->data[c * M + r] = a->data[r * N + c];
+        }
+    }
+    return out;
+}
+
+F1uxTensor* f1ux_silu_new(const F1uxTensor* a) {
+    if (!is_valid_f32_tensor(a)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (!out) return nullptr;
+    for (int64_t i = 0; i < a->numel; ++i) {
+        const float x = a->data[i];
+        out->data[i] = x / (1.0f + std::exp(-x));
+    }
+    return out;
+}
+
+F1uxTensor* f1ux_rms_norm_new(const F1uxTensor* x, const F1uxTensor* weight, float eps) {
+    if (!is_valid_f32_tensor(x)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(x->ndim, x->shape);
+    if (!out) return nullptr;
+    const int64_t cols = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (cols > 0) ? (x->numel / cols) : 0;
+    const bool has_w = is_valid_f32_tensor(weight) && weight->numel == cols;
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* row_in  = x->data + r * cols;
+        float*       row_out = out->data + r * cols;
+        double ss = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const double v = static_cast<double>(row_in[c]);
+            ss += v * v;
+        }
+        const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(cols)) + eps);
+        for (int64_t c = 0; c < cols; ++c) {
+            const float w = has_w ? weight->data[c] : 1.0f;
+            row_out[c] = row_in[c] * inv_rms * w;
+        }
+    }
+    return out;
+}
+
+F1uxTensor* f1ux_softmax_rows_new(const F1uxTensor* a) {
+    if (!is_valid_f32_tensor(a)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (!out) return nullptr;
+    const int64_t cols = (a->ndim >= 2) ? a->shape[a->ndim - 1] : a->numel;
+    const int64_t rows = (cols > 0) ? (a->numel / cols) : 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* row_in  = a->data + r * cols;
+        float*       row_out = out->data + r * cols;
+        const float m = dispatch_vec_max(row_in, cols);
+        double sum = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const float e = std::exp(row_in[c] - m);
+            row_out[c] = e;
+            sum += static_cast<double>(e);
+        }
+        const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+        dispatch_vec_scale(row_out, inv, row_out, cols);
+    }
+    return out;
+}
+
+F1uxTensor* f1ux_rope_new(const F1uxTensor* x, int64_t pos, float theta) {
+    if (!is_valid_f32_tensor(x)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(x->ndim, x->shape);
+    if (!out) return nullptr;
+    const int64_t dim  = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (dim > 0) ? (x->numel / dim) : 0;
+    const int64_t half = dim / 2;
+    const double base  = (theta > 0.0f) ? static_cast<double>(theta) : 10000.0;
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* in_r  = x->data + r * dim;
+        float*       out_r = out->data + r * dim;
+        for (int64_t i = 0; i < half; ++i) {
+            const double freq = 1.0 / std::pow(base, (2.0 * static_cast<double>(i)) / static_cast<double>(dim));
+            const double ang  = static_cast<double>(pos) * freq;
+            const float  cs   = static_cast<float>(std::cos(ang));
+            const float  sn   = static_cast<float>(std::sin(ang));
+            const float  x0   = in_r[2 * i];
+            const float  x1   = in_r[2 * i + 1];
+            out_r[2 * i]      = x0 * cs - x1 * sn;
+            out_r[2 * i + 1]  = x0 * sn + x1 * cs;
+        }
+        if ((dim & 1) != 0) {
+            out_r[dim - 1] = in_r[dim - 1];
+        }
+    }
+    return out;
+}
+
+F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_id) {
+    if (!is_valid_f32_tensor(table) || table->ndim != 2) return nullptr;
+    const int64_t vocab = table->shape[0];
+    const int64_t dim   = table->shape[1];
+    if (token_id < 0 || token_id >= vocab) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create_2d(1, dim);
+    if (!out) return nullptr;
+    std::memcpy(out->data, table->data + token_id * dim, static_cast<size_t>(dim) * sizeof(float));
+    return out;
+}
+
+int64_t f1ux_tensor_argmax(const F1uxTensor* a) {
+    if (!is_valid_f32_tensor(a) || a->numel <= 0) return -1;
+    int64_t best_idx = 0;
+    float   best_val = a->data[0];
+    for (int64_t i = 1; i < a->numel; ++i) {
+        if (a->data[i] > best_val) {
+            best_val = a->data[i];
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+static float bf16_to_f32(uint16_t u) {
+    uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static float f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t  e = 127 - 14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+F1uxTensor* f1ux_load_safetensors(const char* path, const char* tensor_name) {
+    if (!path || !tensor_name) return nullptr;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return nullptr;
+
+    uint64_t header_len = 0;
+    if (std::fread(&header_len, 8, 1, f) != 1 || header_len == 0 || header_len > (64ULL << 20)) {
+        std::fclose(f);
+        return nullptr;
+    }
+
+    std::string header(static_cast<size_t>(header_len), '\0');
+    if (std::fread(&header[0], 1, static_cast<size_t>(header_len), f) != static_cast<size_t>(header_len)) {
+        std::fclose(f);
+        return nullptr;
+    }
+
+    const std::string key = std::string("\"") + tensor_name + "\"";
+    const size_t kpos = header.find(key);
+    if (kpos == std::string::npos) {
+        std::fclose(f);
+        return nullptr;
+    }
+    const size_t obj_start = header.find('{', kpos + key.size());
+    const size_t obj_end   = (obj_start != std::string::npos) ? header.find('}', obj_start) : std::string::npos;
+    if (obj_start == std::string::npos || obj_end == std::string::npos) {
+        std::fclose(f);
+        return nullptr;
+    }
+    const std::string obj = header.substr(obj_start, obj_end - obj_start + 1);
+
+    int dtype = 0; /* 0 = F32, 1 = BF16, 2 = F16 */
+    if (obj.find("\"BF16\"") != std::string::npos)      dtype = 1;
+    else if (obj.find("\"F16\"") != std::string::npos)  dtype = 2;
+    else if (obj.find("\"F32\"") == std::string::npos)  { std::fclose(f); return nullptr; }
+
+    int64_t shape[F1UX_TENSOR_MAX_DIMS] = {1, 1, 1, 1};
+    int64_t ndim = 0;
+    const size_t sp = obj.find("\"shape\"");
+    if (sp != std::string::npos) {
+        const size_t lb = obj.find('[', sp);
+        const size_t rb = (lb != std::string::npos) ? obj.find(']', lb) : std::string::npos;
+        if (lb != std::string::npos && rb != std::string::npos) {
+            const char* p = obj.c_str() + lb + 1;
+            const char* endp = obj.c_str() + rb;
+            while (p < endp && ndim < F1UX_TENSOR_MAX_DIMS) {
+                while (p < endp && (*p < '0' || *p > '9')) ++p;
+                if (p >= endp) break;
+                char* nxt = nullptr;
+                shape[ndim++] = std::strtoll(p, &nxt, 10);
+                p = nxt;
+            }
+        }
+    }
+    if (ndim == 0) { std::fclose(f); return nullptr; }
+
+    uint64_t off_begin = 0, off_end = 0;
+    const size_t dp = obj.find("\"data_offsets\"");
+    if (dp == std::string::npos) { std::fclose(f); return nullptr; }
+    {
+        const size_t lb = obj.find('[', dp);
+        const size_t rb = (lb != std::string::npos) ? obj.find(']', lb) : std::string::npos;
+        if (lb == std::string::npos || rb == std::string::npos) { std::fclose(f); return nullptr; }
+        const char* p = obj.c_str() + lb + 1;
+        char* nxt = nullptr;
+        off_begin = std::strtoull(p, &nxt, 10);
+        while (*nxt && (*nxt < '0' || *nxt > '9')) ++nxt;
+        off_end = std::strtoull(nxt, nullptr, 10);
+    }
+    if (off_end <= off_begin) { std::fclose(f); return nullptr; }
+
+    F1uxTensor* tensor = f1ux_tensor_create(ndim, shape);
+    if (!tensor) { std::fclose(f); return nullptr; }
+
+    const uint64_t data_base = 8ULL + header_len + off_begin;
+    const uint64_t byte_len  = off_end - off_begin;
+#if defined(_WIN32)
+    _fseeki64(f, static_cast<int64_t>(data_base), SEEK_SET);
+#else
+    fseeko(f, static_cast<off_t>(data_base), SEEK_SET);
+#endif
+
+    if (dtype == 0) {
+        const size_t want = static_cast<size_t>(tensor->numel) * sizeof(float);
+        if (byte_len < want || std::fread(tensor->data, 1, want, f) != want) {
+            f1ux_tensor_destroy(tensor);
+            std::fclose(f);
+            return nullptr;
+        }
+    } else {
+        const size_t want_u16 = static_cast<size_t>(tensor->numel);
+        if (byte_len < want_u16 * 2) {
+            f1ux_tensor_destroy(tensor);
+            std::fclose(f);
+            return nullptr;
+        }
+        std::vector<uint16_t> raw(want_u16);
+        if (std::fread(raw.data(), sizeof(uint16_t), want_u16, f) != want_u16) {
+            f1ux_tensor_destroy(tensor);
+            std::fclose(f);
+            return nullptr;
+        }
+        for (size_t i = 0; i < want_u16; ++i) {
+            tensor->data[i] = (dtype == 1) ? bf16_to_f32(raw[i]) : f16_to_f32(raw[i]);
+        }
+    }
+
+    std::fclose(f);
+    return tensor;
 }
 
 } // extern "C"

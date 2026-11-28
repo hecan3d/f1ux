@@ -168,6 +168,19 @@ F1UX_API bool        f1ux_ml_has_rocm(void);
 F1UX_API bool        f1ux_ml_set_device(const char* device_name);
 F1UX_API F1uxStr     f1ux_ml_device(void);
 
+/* Transformer / LLM primitives */
+F1UX_API F1uxTensor* f1ux_tensor_add_new(const F1uxTensor* a, const F1uxTensor* b);
+F1UX_API F1uxTensor* f1ux_tensor_mul_new(const F1uxTensor* a, const F1uxTensor* b);
+F1UX_API F1uxTensor* f1ux_tensor_scale_new(const F1uxTensor* a, float scale);
+F1UX_API F1uxTensor* f1ux_tensor_transpose_new(const F1uxTensor* a);
+F1UX_API F1uxTensor* f1ux_silu_new(const F1uxTensor* a);
+F1UX_API F1uxTensor* f1ux_rms_norm_new(const F1uxTensor* x, const F1uxTensor* weight, float eps);
+F1UX_API F1uxTensor* f1ux_softmax_rows_new(const F1uxTensor* a);
+F1UX_API F1uxTensor* f1ux_rope_new(const F1uxTensor* x, int64_t pos, float theta);
+F1UX_API F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_id);
+F1UX_API int64_t     f1ux_tensor_argmax(const F1uxTensor* a);
+F1UX_API F1uxTensor* f1ux_load_safetensors(const char* path, const char* tensor_name);
+
 /* ============================================================================
  * 4. rt_gfx: Sokol-окно, батч-рендерер 2D/UI, 3D-камера/меши и ввод
  * ============================================================================ */

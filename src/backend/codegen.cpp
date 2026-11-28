@@ -2557,6 +2557,17 @@ private:
         add("f1ux_ml_has_rocm",        {},                bl);
         add("f1ux_ml_set_device",      {ptr},             bl);
         add("f1ux_ml_device",          {},                st);
+        add("f1ux_tensor_add_new",     {tns, tns},        tns);
+        add("f1ux_tensor_mul_new",     {tns, tns},        tns);
+        add("f1ux_tensor_scale_new",   {tns, f32},        tns);
+        add("f1ux_tensor_transpose_new",{tns},            tns);
+        add("f1ux_silu_new",           {tns},             tns);
+        add("f1ux_rms_norm_new",       {tns, tns, f32},   tns);
+        add("f1ux_softmax_rows_new",   {tns},             tns);
+        add("f1ux_rope_new",           {tns, i64, f32},   tns);
+        add("f1ux_embedding_new",      {tns, i64},        tns);
+        add("f1ux_tensor_argmax",      {tns},             i64);
+        add("f1ux_load_safetensors",   {ptr, ptr},        tns);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
@@ -2906,6 +2917,13 @@ private:
                             e.inferred_type = F1uxType::make(TypeKind::Bool);
                         } else if (e.op == "device") {
                             e.inferred_type = F1uxType::make(TypeKind::Str);
+                        } else if (e.op == "argmax") {
+                            e.inferred_type = F1uxType::make(TypeKind::I64);
+                        } else if (e.op == "add" || e.op == "mul" || e.op == "scale" ||
+                                   e.op == "transpose" || e.op == "silu" || e.op == "rms_norm" ||
+                                   e.op == "softmax" || e.op == "rope" || e.op == "embedding" ||
+                                   e.op == "load_safetensors") {
+                            e.inferred_type = F1uxType::make_tensor({});
                         } else if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
                             std::vector<int64_t> dims;
                             if (!e.args.empty() && e.args[0]->kind == Expr::Kind::ArrayLit) {
@@ -4910,6 +4928,23 @@ private:
                     const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
                     emit_abi_call("f1ux_ml_device", {}, false, str_t, dst);
                     return true;
+                }
+                if (e.op == "add" || e.op == "mul" || e.op == "scale" || e.op == "transpose" ||
+                    e.op == "silu" || e.op == "rms_norm" || e.op == "softmax" ||
+                    e.op == "rope" || e.op == "embedding" || e.op == "argmax" ||
+                    e.op == "load_safetensors") {
+                    if (e.op == "add") e.str_val = "f1ux_tensor_add_new";
+                    else if (e.op == "mul") e.str_val = "f1ux_tensor_mul_new";
+                    else if (e.op == "scale") e.str_val = "f1ux_tensor_scale_new";
+                    else if (e.op == "transpose") e.str_val = "f1ux_tensor_transpose_new";
+                    else if (e.op == "silu") e.str_val = "f1ux_silu_new";
+                    else if (e.op == "rms_norm") e.str_val = "f1ux_rms_norm_new";
+                    else if (e.op == "softmax") e.str_val = "f1ux_softmax_rows_new";
+                    else if (e.op == "rope") e.str_val = "f1ux_rope_new";
+                    else if (e.op == "embedding") e.str_val = "f1ux_embedding_new";
+                    else if (e.op == "argmax") e.str_val = "f1ux_tensor_argmax";
+                    else e.str_val = "f1ux_load_safetensors";
+                    return emit_call(e, agg_dest_off, err);
                 }
             }
             if (ns == "ml" && (e.op == "zeros" || e.op == "randn") && !e.args.empty() &&

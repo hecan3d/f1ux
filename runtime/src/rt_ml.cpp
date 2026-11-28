@@ -1887,6 +1887,16 @@ int64_t f1ux_tensor_argmax(const F1uxTensor* a) {
     return best_idx;
 }
 
+F1uxTensor* f1ux_tensor_reshape_2d(const F1uxTensor* a, int64_t rows, int64_t cols) {
+    if (!is_valid_f32_tensor(a) || rows <= 0 || cols <= 0 || rows * cols != a->numel) {
+        return nullptr;
+    }
+    F1uxTensor* out = f1ux_tensor_create_2d(rows, cols);
+    if (!out) return nullptr;
+    std::memcpy(out->data, a->data, static_cast<size_t>(a->numel) * sizeof(float));
+    return out;
+}
+
 static float bf16_to_f32(uint16_t u) {
     uint32_t bits = static_cast<uint32_t>(u) << 16;
     float f = 0.0f;

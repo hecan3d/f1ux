@@ -2567,6 +2567,7 @@ private:
         add("f1ux_rope_new",           {tns, i64, f32},   tns);
         add("f1ux_embedding_new",      {tns, i64},        tns);
         add("f1ux_tensor_argmax",      {tns},             i64);
+        add("f1ux_tensor_reshape_2d",  {tns, i64, i64},   tns);
         add("f1ux_load_safetensors",   {ptr, ptr},        tns);
         add("f1ux_kv_cache_update",    {tns, i64, tns},   vd);
         add("f1ux_attention_step",     {tns, tns, tns, i64, i64, i64, i64}, tns);
@@ -2935,7 +2936,8 @@ private:
                         } else if (e.op == "add" || e.op == "mul" || e.op == "scale" ||
                                    e.op == "transpose" || e.op == "silu" || e.op == "rms_norm" ||
                                    e.op == "softmax" || e.op == "rope" || e.op == "embedding" ||
-                                   e.op == "load_safetensors" || e.op == "attention_step") {
+                                   e.op == "load_safetensors" || e.op == "attention_step" ||
+                                   e.op == "reshape_2d") {
                             e.inferred_type = F1uxType::make_tensor({});
                         } else if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
                             std::vector<int64_t> dims;
@@ -4947,7 +4949,8 @@ private:
                     e.op == "rope" || e.op == "embedding" || e.op == "argmax" ||
                     e.op == "load_safetensors" || e.op == "kv_cache_update" ||
                     e.op == "attention_step" || e.op == "tokenizer_load" ||
-                    e.op == "tokenizer_encode" || e.op == "tokenizer_decode") {
+                    e.op == "tokenizer_encode" || e.op == "tokenizer_decode" ||
+                    e.op == "reshape_2d") {
                     if (e.op == "add") e.str_val = "f1ux_tensor_add_new";
                     else if (e.op == "mul") e.str_val = "f1ux_tensor_mul_new";
                     else if (e.op == "scale") e.str_val = "f1ux_tensor_scale_new";
@@ -4958,6 +4961,7 @@ private:
                     else if (e.op == "rope") e.str_val = "f1ux_rope_new";
                     else if (e.op == "embedding") e.str_val = "f1ux_embedding_new";
                     else if (e.op == "argmax") e.str_val = "f1ux_tensor_argmax";
+                    else if (e.op == "reshape_2d") e.str_val = "f1ux_tensor_reshape_2d";
                     else if (e.op == "load_safetensors") e.str_val = "f1ux_load_safetensors";
                     else if (e.op == "kv_cache_update") e.str_val = "f1ux_kv_cache_update";
                     else if (e.op == "attention_step") e.str_val = "f1ux_attention_step";

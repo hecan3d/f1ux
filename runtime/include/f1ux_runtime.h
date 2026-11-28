@@ -179,6 +179,7 @@ F1UX_API F1uxTensor* f1ux_softmax_rows_new(const F1uxTensor* a);
 F1UX_API F1uxTensor* f1ux_rope_new(const F1uxTensor* x, int64_t pos, float theta);
 F1UX_API F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_id);
 F1UX_API int64_t     f1ux_tensor_argmax(const F1uxTensor* a);
+F1UX_API F1uxTensor* f1ux_tensor_reshape_2d(const F1uxTensor* a, int64_t rows, int64_t cols);
 F1UX_API F1uxTensor* f1ux_load_safetensors(const char* path, const char* tensor_name);
 
 /* KV-cache, Grouped-Query Attention & Byte-level BPE Tokenizer */

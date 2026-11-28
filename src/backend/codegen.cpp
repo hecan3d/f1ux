@@ -2574,6 +2574,10 @@ private:
         add("f1ux_tokenizer_load",     {ptr},             ptr);
         add("f1ux_tokenizer_encode",   {ptr, ptr, ptr},   F1uxType::make_slice(i64));
         add("f1ux_tokenizer_decode",   {ptr, i64},        st);
+        add("f1ux_dequant_q8_0",       {ptr, i64, i64, i64}, tns);
+        add("f1ux_dequant_q4_k",       {ptr, i64, i64, i64}, tns);
+        add("f1ux_matmul_q8_0",        {tns, ptr, i64, i64}, tns);
+        add("f1ux_matmul_q4_k",        {tns, ptr, i64, i64}, tns);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
@@ -2937,7 +2941,9 @@ private:
                                    e.op == "transpose" || e.op == "silu" || e.op == "rms_norm" ||
                                    e.op == "softmax" || e.op == "rope" || e.op == "embedding" ||
                                    e.op == "load_safetensors" || e.op == "attention_step" ||
-                                   e.op == "reshape_2d") {
+                                   e.op == "reshape_2d" || e.op == "dequant_q8_0" ||
+                                   e.op == "dequant_q4_k" || e.op == "matmul_q8_0" ||
+                                   e.op == "matmul_q4_k") {
                             e.inferred_type = F1uxType::make_tensor({});
                         } else if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
                             std::vector<int64_t> dims;
@@ -4942,6 +4948,42 @@ private:
                     const F1uxType str_t = F1uxType::make(TypeKind::Str);
                     const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
                     emit_abi_call("f1ux_ml_device", {}, false, str_t, dst);
+                    return true;
+                }
+                if ((e.op == "dequant_q8_0" || e.op == "dequant_q4_k") && e.args.size() == 3) {
+                    const F1uxType sl_t  = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
+                    const F1uxType tns_t = F1uxType::make_tensor({});
+                    const int64_t ss = alloc_stack(16, 8);
+                    const int64_t sd = alloc_stack(8, 8);
+                    const int64_t sl = alloc_stack(8, 8);
+                    const int64_t sr = alloc_stack(8, 8);
+                    const int64_t sc = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], sl_t, ss, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], i64_t, sr, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], i64_t, sc, err)) return false;
+                    body_os_ << "    mov rax, qword ptr [rbp - " << ss << "]\n    mov qword ptr [rbp - " << sd << "], rax\n";
+                    body_os_ << "    mov rax, qword ptr [rbp - " << (ss - 8) << "]\n    mov qword ptr [rbp - " << sl << "], rax\n";
+                    emit_abi_call(e.op == "dequant_q8_0" ? "f1ux_dequant_q8_0" : "f1ux_dequant_q4_k",
+                                  {{ptr_t, sd}, {i64_t, sl}, {i64_t, sr}, {i64_t, sc}},
+                                  false, tns_t, 0);
+                    return true;
+                }
+                if ((e.op == "matmul_q8_0" || e.op == "matmul_q4_k") && e.args.size() == 3) {
+                    const F1uxType sl_t  = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
+                    const F1uxType tns_t = F1uxType::make_tensor({});
+                    const int64_t sa = alloc_stack(8, 8);
+                    const int64_t ss = alloc_stack(16, 8);
+                    const int64_t sd = alloc_stack(8, 8);
+                    const int64_t sl = alloc_stack(8, 8);
+                    const int64_t so = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], tns_t, sa, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], sl_t, ss, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], i64_t, so, err)) return false;
+                    body_os_ << "    mov rax, qword ptr [rbp - " << ss << "]\n    mov qword ptr [rbp - " << sd << "], rax\n";
+                    body_os_ << "    mov rax, qword ptr [rbp - " << (ss - 8) << "]\n    mov qword ptr [rbp - " << sl << "], rax\n";
+                    emit_abi_call(e.op == "matmul_q8_0" ? "f1ux_matmul_q8_0" : "f1ux_matmul_q4_k",
+                                  {{tns_t, sa}, {ptr_t, sd}, {i64_t, sl}, {i64_t, so}},
+                                  false, tns_t, 0);
                     return true;
                 }
                 if (e.op == "add" || e.op == "mul" || e.op == "scale" || e.op == "transpose" ||

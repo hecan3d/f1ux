@@ -182,6 +182,12 @@ F1UX_API int64_t     f1ux_tensor_argmax(const F1uxTensor* a);
 F1UX_API F1uxTensor* f1ux_tensor_reshape_2d(const F1uxTensor* a, int64_t rows, int64_t cols);
 F1UX_API F1uxTensor* f1ux_load_safetensors(const char* path, const char* tensor_name);
 
+/* Quantized blocks (GGUF Q8_0 / Q4_K): dequantize & fused matmul */
+F1UX_API F1uxTensor* f1ux_dequant_q8_0(const void* data, int64_t byte_len, int64_t rows, int64_t cols);
+F1UX_API F1uxTensor* f1ux_dequant_q4_k(const void* data, int64_t byte_len, int64_t rows, int64_t cols);
+F1UX_API F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features);
+F1UX_API F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features);
+
 /* KV-cache, Grouped-Query Attention & Byte-level BPE Tokenizer */
 F1UX_API void        f1ux_kv_cache_update(F1uxTensor* cache, int64_t pos, const F1uxTensor* vec);
 F1UX_API F1uxTensor* f1ux_attention_step(const F1uxTensor* q,

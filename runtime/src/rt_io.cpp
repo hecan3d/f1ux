@@ -784,6 +784,33 @@ bool parse_tar_tv_size(const std::string& line, uint64_t& out_size) {
     return true;
 }
 
+static F1uxStr sha256_finalize_hex(uint32_t state[8], uint8_t buf[64], size_t buf_len, uint64_t total_bits, F1uxArena* arena) {
+    buf[buf_len++] = 0x80;
+    if (buf_len > 56) {
+        while (buf_len < 64) buf[buf_len++] = 0;
+        sha256_transform(state, buf);
+        buf_len = 0;
+    }
+    while (buf_len < 56) buf[buf_len++] = 0;
+    for (int i = 7; i >= 0; --i) {
+        buf[buf_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);
+    }
+    sha256_transform(state, buf);
+
+    static const char kHex[] = "0123456789abcdef";
+    char* hex = arena
+        ? static_cast<char*>(f1ux_arena_alloc_aligned(arena, 65, 1))
+        : static_cast<char*>(std::malloc(65));
+    if (!hex) return {nullptr, 0};
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 7; j >= 0; --j) {
+            hex[i * 8 + (7 - j)] = kHex[(state[i] >> (j * 4)) & 0xF];
+        }
+    }
+    hex[64] = '\0';
+    return {hex, 64};
+}
+
 } // namespace
 
 F1uxStr f1ux_io_sha256(const char* path, F1uxArena* arena) {
@@ -816,30 +843,30 @@ F1uxStr f1ux_io_sha256(const char* path, F1uxArena* arena) {
     }
     std::fclose(f);
 
-    buf[buf_len++] = 0x80;
-    if (buf_len > 56) {
-        while (buf_len < 64) buf[buf_len++] = 0;
-        sha256_transform(state, buf);
-        buf_len = 0;
-    }
-    while (buf_len < 56) buf[buf_len++] = 0;
-    for (int i = 7; i >= 0; --i) {
-        buf[buf_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);
-    }
-    sha256_transform(state, buf);
+    return sha256_finalize_hex(state, buf, buf_len, total_bits, arena);
+}
 
-    static const char kHex[] = "0123456789abcdef";
-    char* hex = arena
-        ? static_cast<char*>(f1ux_arena_alloc_aligned(arena, 65, 1))
-        : static_cast<char*>(std::malloc(65));
-    if (!hex) return {nullptr, 0};
-    for (int i = 0; i < 8; ++i) {
-        for (int j = 7; j >= 0; --j) {
-            hex[i * 8 + (7 - j)] = kHex[(state[i] >> (j * 4)) & 0xF];
+F1uxStr f1ux_io_sha256_str(F1uxStr s, F1uxArena* arena) {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t buf[64];
+    size_t len = (s.data && s.len > 0) ? static_cast<size_t>(s.len) : 0;
+    uint64_t total_bits = static_cast<uint64_t>(len) * 8ULL;
+    size_t buf_len = 0;
+    size_t off = 0;
+    while (off < len) {
+        const size_t take = std::min(64 - buf_len, len - off);
+        std::memcpy(buf + buf_len, s.data + off, take);
+        buf_len += take;
+        off += take;
+        if (buf_len == 64) {
+            sha256_transform(state, buf);
+            buf_len = 0;
         }
     }
-    hex[64] = '\0';
-    return {hex, 64};
+    return sha256_finalize_hex(state, buf, buf_len, total_bits, arena);
 }
 
 bool f1ux_archive_extract(const char* archive_path, const char* dest_dir) {

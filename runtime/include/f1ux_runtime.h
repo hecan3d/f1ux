@@ -547,6 +547,7 @@ F1UX_API bool      f1ux_io_remove_tree_in(const char* root_dir, const char* path
 F1UX_API bool      f1ux_io_copy_file(const char* src, const char* dst);
 F1UX_API F1uxSlice f1ux_io_list_dir(const char* path, F1uxArena* arena);
 F1UX_API F1uxStr   f1ux_io_sha256(const char* path, F1uxArena* arena);
+F1UX_API F1uxStr   f1ux_io_sha256_str(F1uxStr data, F1uxArena* arena);
 F1UX_API F1uxStr   f1ux_last_error(void);
 F1UX_API void      f1ux_set_last_error(const char* msg);
 

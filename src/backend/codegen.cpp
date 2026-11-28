@@ -2688,6 +2688,7 @@ private:
         add("f1ux_io_copy_file",       {ptr, ptr},        bl);
         add("f1ux_io_list_dir",        {ptr, ptr},        F1uxType::make_slice(st));
         add("f1ux_io_sha256",          {ptr, ptr},        st);
+        add("f1ux_io_sha256_str",      {st, ptr},         st);
         add("f1ux_last_error",         {},                st);
         add("f1ux_net_http_get",       {ptr, ptr},        st);
         add("f1ux_net_download_file",  {ptr, ptr},        bl);
@@ -2910,7 +2911,7 @@ private:
                     if (ns == "io") {
                         if (e.op == "read_file") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
                         else if (e.op == "list_dir") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::Str));
-                        else if (e.op == "input" || e.op == "input_word" || e.op == "sha256" || e.op == "last_error") e.inferred_type = F1uxType::make(TypeKind::Str);
+                        else if (e.op == "input" || e.op == "input_word" || e.op == "sha256" || e.op == "sha256_str" || e.op == "last_error") e.inferred_type = F1uxType::make(TypeKind::Str);
                         else if (e.op == "input_i32") e.inferred_type = F1uxType::make(TypeKind::I32);
                         else if (e.op == "input_i64") e.inferred_type = F1uxType::make(TypeKind::I64);
                         else if (e.op == "input_f32") e.inferred_type = F1uxType::make(TypeKind::F32);
@@ -4876,7 +4877,7 @@ private:
                 }
                 if (e.op == "mkdir" || e.op == "is_dir" || e.op == "remove" ||
                     e.op == "remove_tree" || e.op == "remove_tree_in" ||
-                    e.op == "copy_file" || e.op == "list_dir" || e.op == "sha256") {
+                    e.op == "copy_file" || e.op == "list_dir" || e.op == "sha256" || e.op == "sha256_str") {
                     e.str_val = "f1ux_io_" + e.op;
                     return emit_call(e, agg_dest_off, err);
                 }

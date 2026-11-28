@@ -711,6 +711,24 @@ private:
             return false;
         }
         const std::string name = advance().text;
+        if (match(TokKind::Dot)) {
+            if (!check(TokKind::Ident)) {
+                err = error_at("Expected type name after '" + name + ".'");
+                return false;
+            }
+            const std::string sub = advance().text;
+            if (name == "net" && sub == "Socket") {
+                out = F1uxType::make(TypeKind::I64);
+                return true;
+            }
+            if (name == "gfx" || name == "mem" || name == "thread" || name == "io" ||
+                name == "ml" || name == "net" || name == "input" || name == "strings" || name == "os") {
+                out = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                return true;
+            }
+            err = error_at("Unknown type '" + name + "." + sub + "'");
+            return false;
+        }
         if (name == "void")  { out = F1uxType::make(TypeKind::Void); return true; }
         if (name == "i8")    { out = F1uxType::make(TypeKind::I8);   return true; }
         if (name == "i16")   { out = F1uxType::make(TypeKind::I16);  return true; }
@@ -2923,7 +2941,13 @@ private:
             case Expr::Kind::Index: {
                 const F1uxType base = infer_expr_type(*e.lhs);
                 infer_expr_type(*e.rhs);
-                if ((base.kind == TypeKind::Array || base.kind == TypeKind::Slice) && base.elem_type) {
+                if (base.kind == TypeKind::Tensor) {
+                    if (e.lhs->kind == Expr::Kind::Index || base.tensor_dims.size() == 1) {
+                        e.inferred_type = F1uxType::make(TypeKind::F32);
+                    } else {
+                        e.inferred_type = F1uxType::make_tensor({});
+                    }
+                } else if ((base.kind == TypeKind::Array || base.kind == TypeKind::Slice) && base.elem_type) {
                     e.inferred_type = *base.elem_type;
                 } else if (base.kind == TypeKind::Ptr && base.pointee) {
                     e.inferred_type = *base.pointee;
@@ -3482,6 +3506,38 @@ private:
                 if (st.lhs_expr) {
                     const F1uxType lt = infer_expr_type(*st.lhs_expr);
                     const F1uxType rt = infer_expr_type(*st.expr);
+                    if (st.lhs_expr->kind == Expr::Kind::Index && st.assign_op.empty()) {
+                        Expr& ix = *st.lhs_expr;
+                        const F1uxType tns_t = F1uxType::make_tensor({});
+                        const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+                        const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                        if (ix.lhs->kind == Expr::Kind::Index && ix.lhs->lhs->inferred_type.kind == TypeKind::Tensor) {
+                            const int64_t st_slot = alloc_stack(8, 8);
+                            const int64_t si_slot = alloc_stack(8, 8);
+                            const int64_t sj_slot = alloc_stack(8, 8);
+                            const int64_t sv_slot = alloc_stack(8, 8);
+                            if (!emit_store_expr_to_slot(*ix.lhs->lhs, tns_t, st_slot, err)) return false;
+                            if (!emit_store_expr_to_slot(*ix.lhs->rhs, i64_t, si_slot, err)) return false;
+                            if (!emit_store_expr_to_slot(*ix.rhs,      i64_t, sj_slot, err)) return false;
+                            if (!emit_store_expr_to_slot(*st.expr,     f32_t, sv_slot, err)) return false;
+                            emit_abi_call("f1ux_tensor_set_2d",
+                                          {{tns_t, st_slot}, {i64_t, si_slot}, {i64_t, sj_slot}, {f32_t, sv_slot}},
+                                          false, F1uxType::make(TypeKind::Void), 0);
+                            return true;
+                        }
+                        if (ix.lhs->inferred_type.kind == TypeKind::Tensor) {
+                            const int64_t st_slot = alloc_stack(8, 8);
+                            const int64_t si_slot = alloc_stack(8, 8);
+                            const int64_t sv_slot = alloc_stack(8, 8);
+                            if (!emit_store_expr_to_slot(*ix.lhs,  tns_t, st_slot, err)) return false;
+                            if (!emit_store_expr_to_slot(*ix.rhs,  i64_t, si_slot, err)) return false;
+                            if (!emit_store_expr_to_slot(*st.expr, f32_t, sv_slot, err)) return false;
+                            emit_abi_call("f1ux_tensor_set",
+                                          {{tns_t, st_slot}, {i64_t, si_slot}, {f32_t, sv_slot}},
+                                          false, F1uxType::make(TypeKind::Void), 0);
+                            return true;
+                        }
+                    }
                     const int64_t addr_slot = alloc_stack(8, 8);
                     if (!emit_lvalue_addr(*st.lhs_expr, err)) return false;
                     body_os_ << "    mov qword ptr [rbp - " << addr_slot << "], rax\n";
@@ -4036,6 +4092,31 @@ private:
             }
 
             case Expr::Kind::Index: {
+                const F1uxType tns_t = F1uxType::make_tensor({});
+                const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+                const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                if (e.lhs->kind == Expr::Kind::Index && e.lhs->lhs->inferred_type.kind == TypeKind::Tensor) {
+                    const int64_t st_slot = alloc_stack(8, 8);
+                    const int64_t si_slot = alloc_stack(8, 8);
+                    const int64_t sj_slot = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.lhs->lhs, tns_t, st_slot, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.lhs->rhs, i64_t, si_slot, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.rhs,      i64_t, sj_slot, err)) return false;
+                    emit_abi_call("f1ux_tensor_get_2d",
+                                  {{tns_t, st_slot}, {i64_t, si_slot}, {i64_t, sj_slot}},
+                                  false, f32_t, 0);
+                    return true;
+                }
+                if (e.lhs->inferred_type.kind == TypeKind::Tensor) {
+                    const int64_t st_slot = alloc_stack(8, 8);
+                    const int64_t si_slot = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.lhs, tns_t, st_slot, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.rhs, i64_t, si_slot, err)) return false;
+                    emit_abi_call("f1ux_tensor_get",
+                                  {{tns_t, st_slot}, {i64_t, si_slot}},
+                                  false, f32_t, 0);
+                    return true;
+                }
                 if (!emit_lvalue_addr(e, err)) return false;
                 emit_load_from_addr_rax(e.inferred_type, agg_dest_off);
                 return true;

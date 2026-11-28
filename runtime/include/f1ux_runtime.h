@@ -538,6 +538,19 @@ F1UX_API F1uxSlice f1ux_os_args(void);
 F1UX_API F1uxStr   f1ux_os_env(const char* name);
 F1UX_API void      f1ux_os_exit(int32_t code);
 
+/* Filesystem, HTTP(S) & Archive helpers (for package managers / tooling) */
+F1UX_API bool      f1ux_io_mkdir(const char* path);
+F1UX_API bool      f1ux_io_is_dir(const char* path);
+F1UX_API bool      f1ux_io_remove(const char* path);
+F1UX_API bool      f1ux_io_copy_file(const char* src, const char* dst);
+F1UX_API F1uxSlice f1ux_io_list_dir(const char* path, F1uxArena* arena);
+
+F1UX_API F1uxStr   f1ux_net_http_get(const char* url, F1uxArena* arena);
+F1UX_API bool      f1ux_net_download_file(const char* url, const char* dest_path);
+
+F1UX_API bool      f1ux_archive_extract(const char* archive_path, const char* dest_dir);
+F1UX_API bool      f1ux_archive_pack(const char* src_dir, const char* archive_path);
+
 /* Запуск внешней команды (shell). Возвращает код возврата. */
 F1UX_API int32_t   f1ux_run_command(const char* command);
 /* То же, но без всплывающего консольного окна (Windows: CREATE_NO_WINDOW) */

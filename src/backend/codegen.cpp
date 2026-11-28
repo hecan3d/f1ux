@@ -2680,6 +2680,15 @@ private:
         add("f1ux_net_send",           {i64, ptr, i64},   i32);
         add("f1ux_net_recv",           {i64, ptr, i64},   i32);
         add("f1ux_net_close",          {i64},             vd);
+        add("f1ux_io_mkdir",           {ptr},             bl);
+        add("f1ux_io_is_dir",          {ptr},             bl);
+        add("f1ux_io_remove",          {ptr},             bl);
+        add("f1ux_io_copy_file",       {ptr, ptr},        bl);
+        add("f1ux_io_list_dir",        {ptr, ptr},        F1uxType::make_slice(st));
+        add("f1ux_net_http_get",       {ptr, ptr},        st);
+        add("f1ux_net_download_file",  {ptr, ptr},        bl);
+        add("f1ux_archive_extract",    {ptr, ptr},        bl);
+        add("f1ux_archive_pack",       {ptr, ptr},        bl);
         add("f1ux_str_contains",       {st, st},          bl);
         add("f1ux_str_starts_with",    {st, st},          bl);
         add("f1ux_str_trim",           {st},              st);
@@ -2896,6 +2905,7 @@ private:
                     }
                     if (ns == "io") {
                         if (e.op == "read_file") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
+                        else if (e.op == "list_dir") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::Str));
                         else if (e.op == "input" || e.op == "input_word") e.inferred_type = F1uxType::make(TypeKind::Str);
                         else if (e.op == "input_i32") e.inferred_type = F1uxType::make(TypeKind::I32);
                         else if (e.op == "input_i64") e.inferred_type = F1uxType::make(TypeKind::I64);
@@ -2907,7 +2917,13 @@ private:
                     if (ns == "net") {
                         if (e.op == "tcp_connect" || e.op == "tcp_listen" || e.op == "tcp_accept") e.inferred_type = F1uxType::make(TypeKind::I64);
                         else if (e.op == "send" || e.op == "recv") e.inferred_type = F1uxType::make(TypeKind::I32);
+                        else if (e.op == "http_get") e.inferred_type = F1uxType::make(TypeKind::Str);
+                        else if (e.op == "download_file") e.inferred_type = F1uxType::make(TypeKind::Bool);
                         else e.inferred_type = F1uxType::make(TypeKind::Void);
+                        return e.inferred_type;
+                    }
+                    if (ns == "archive") {
+                        e.inferred_type = F1uxType::make(TypeKind::Bool);
                         return e.inferred_type;
                     }
                     if (ns == "strings") {
@@ -4854,6 +4870,11 @@ private:
                     e.str_val = "f1ux_file_exists";
                     return emit_call(e, agg_dest_off, err);
                 }
+                if (e.op == "mkdir" || e.op == "is_dir" || e.op == "remove" ||
+                    e.op == "copy_file" || e.op == "list_dir") {
+                    e.str_val = "f1ux_io_" + e.op;
+                    return emit_call(e, agg_dest_off, err);
+                }
                 if (e.op == "has_next" && e.args.empty()) {
                     emit_abi_call("f1ux_io_has_next", {}, false, F1uxType::make(TypeKind::Bool), 0);
                     return true;
@@ -4916,6 +4937,10 @@ private:
                     return true;
                 }
                 e.str_val = "f1ux_net_" + e.op;
+                return emit_call(e, agg_dest_off, err);
+            }
+            if (ns == "archive") {
+                e.str_val = "f1ux_archive_" + e.op;
                 return emit_call(e, agg_dest_off, err);
             }
             if (ns == "strings") {

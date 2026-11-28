@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sys/stat.h>
 #include <string>
 #include <vector>
@@ -401,6 +402,98 @@ bool f1ux_io_has_next(void) {
     }
     std::ungetc(ch, stdin);
     return true;
+}
+
+bool f1ux_io_mkdir(const char* path) {
+    if (!path || !*path) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path), ec);
+    return !ec;
+}
+
+bool f1ux_io_is_dir(const char* path) {
+    if (!path || !*path) return false;
+    std::error_code ec;
+    return std::filesystem::is_directory(std::filesystem::path(path), ec);
+}
+
+bool f1ux_io_remove(const char* path) {
+    if (!path || !*path) return false;
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(path), ec);
+    return !ec;
+}
+
+bool f1ux_io_copy_file(const char* src, const char* dst) {
+    if (!src || !*src || !dst || !*dst) return false;
+    std::error_code ec;
+    return std::filesystem::copy_file(
+        std::filesystem::path(src),
+        std::filesystem::path(dst),
+        std::filesystem::copy_options::overwrite_existing,
+        ec);
+}
+
+F1uxSlice f1ux_io_list_dir(const char* path, F1uxArena* arena) {
+    if (!path || !*path) return {nullptr, 0};
+    std::error_code ec;
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(path), ec)) {
+        names.push_back(entry.path().filename().string());
+    }
+    if (ec || names.empty()) return {nullptr, 0};
+
+    const size_t arr_bytes = names.size() * sizeof(F1uxStr);
+    F1uxStr* out = arena
+        ? static_cast<F1uxStr*>(f1ux_arena_alloc_aligned(arena, arr_bytes, 8))
+        : static_cast<F1uxStr*>(std::malloc(arr_bytes));
+    if (!out) return {nullptr, 0};
+
+    for (size_t i = 0; i < names.size(); ++i) {
+        const size_t slen = names[i].size();
+        char* buf = arena
+            ? static_cast<char*>(f1ux_arena_alloc_aligned(arena, slen + 1, 1))
+            : static_cast<char*>(std::malloc(slen + 1));
+        if (!buf) {
+            out[i] = {nullptr, 0};
+            continue;
+        }
+        std::memcpy(buf, names[i].data(), slen);
+        buf[slen] = '\0';
+        out[i] = {buf, static_cast<int64_t>(slen)};
+    }
+    return {out, static_cast<int64_t>(names.size())};
+}
+
+static bool has_unsafe_quote(const char* s) {
+    if (!s) return true;
+    for (const char* p = s; *p; ++p) {
+        if (*p == '"' || *p == '\n' || *p == '\r') return true;
+    }
+    return false;
+}
+
+bool f1ux_archive_extract(const char* archive_path, const char* dest_dir) {
+    if (!archive_path || !*archive_path || !dest_dir || !*dest_dir) return false;
+    if (has_unsafe_quote(archive_path) || has_unsafe_quote(dest_dir)) return false;
+    f1ux_io_mkdir(dest_dir);
+    std::string cmd = std::string("tar -xf \"") + archive_path + "\" -C \"" + dest_dir + "\"";
+    return f1ux_run_command_quiet(cmd.c_str()) == 0;
+}
+
+bool f1ux_archive_pack(const char* src_dir, const char* archive_path) {
+    if (!src_dir || !*src_dir || !archive_path || !*archive_path) return false;
+    if (has_unsafe_quote(src_dir) || has_unsafe_quote(archive_path)) return false;
+    const std::string ap(archive_path);
+    std::string cmd;
+    if (ap.size() >= 7 && ap.substr(ap.size() - 7) == ".tar.gz") {
+        cmd = std::string("tar -czf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
+    } else if (ap.size() >= 4 && ap.substr(ap.size() - 4) == ".tgz") {
+        cmd = std::string("tar -czf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
+    } else {
+        cmd = std::string("tar -a -cf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
+    }
+    return f1ux_run_command_quiet(cmd.c_str()) == 0;
 }
 
 } // extern "C"

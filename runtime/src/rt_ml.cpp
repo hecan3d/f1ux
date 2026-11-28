@@ -897,28 +897,292 @@ void* dyn_sym(DynLib lib, const char* name) {
 std::atomic<int> g_active_device{F1UX_DEVICE_CPU};
 std::mutex g_gpu_mutex;
 
-/* --- CUDA Driver + cuBLAS --- */
+/* --- CUDA Driver + cuBLAS + NVRTC (Quantized VRAM Cache) --- */
+struct CudaCachedWeight {
+    uint64_t d_ptr  = 0;
+    size_t   bytes  = 0;
+    int      kind   = 0; /* 0 = raw quant (Q8_0/Q4_K/Q6_K), 1 = FP16 */
+};
+
+static const char* kF1uxCudaQuantSrc = R"CUDA(
+__device__ __forceinline__ float f1ux_f16_to_f32(unsigned short h) {
+    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
+    unsigned int exp  = (h >> 10) & 0x1Fu;
+    unsigned int mant = h & 0x03FFu;
+    unsigned int bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            unsigned int m = mant;
+            int e = 127 - 14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (((unsigned int)e) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    }
+    return val;
+}
+
+extern "C" __global__ void f1ux_q8_0_matmul(
+    const float* __restrict__ A,
+    const unsigned char* __restrict__ B,
+    float* __restrict__ C,
+    int M, int K, int N, int nb)
+{
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane    = threadIdx.x & 31;
+    int m = blockIdx.y;
+    int n = warp_id;
+    if (m >= M || n >= N) return;
+
+    const float* a_row = A + (long long)m * K;
+    const unsigned char* b_row = B + (long long)n * nb * 34;
+
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = b_row + b * 34;
+        unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+        float d = f1ux_f16_to_f32(d_bits);
+        signed char q = (signed char)blk[2 + lane];
+        sum += d * a_row[b * 32 + lane] * (float)q;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) C[(long long)m * N + n] = sum;
+}
+
+extern "C" __global__ void f1ux_q4_k_matmul(
+    const float* __restrict__ A,
+    const unsigned char* __restrict__ B,
+    float* __restrict__ C,
+    int M, int K, int N, int nb)
+{
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane    = threadIdx.x & 31;
+    int m = blockIdx.y;
+    int n = warp_id;
+    if (m >= M || n >= N) return;
+
+    const float* a_row = A + (long long)m * K;
+    const unsigned char* b_row = B + (long long)n * nb * 144;
+
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = b_row + b * 144;
+        unsigned short d_bits    = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+        unsigned short dmin_bits = (unsigned short)blk[2] | ((unsigned short)blk[3] << 8);
+        float d    = f1ux_f16_to_f32(d_bits);
+        float dmin = f1ux_f16_to_f32(dmin_bits);
+        const unsigned char* scales = blk + 4;
+        const unsigned char* qs     = blk + 16;
+        const float* ap = a_row + b * 256;
+
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            unsigned char sc1, m1, sc2, m2;
+            if (is < 4) {
+                sc1 = scales[is] & 63;     m1 = scales[is + 4] & 63;
+                sc2 = scales[is + 1] & 63; m2 = scales[is + 5] & 63;
+            } else {
+                sc1 = (scales[is + 4] & 0x0F) | ((scales[is - 4] >> 6) << 4);
+                m1  = (scales[is + 4] >> 4)   | ((scales[is] >> 6) << 4);
+                sc2 = (scales[is + 5] & 0x0F) | ((scales[is - 3] >> 6) << 4);
+                m2  = (scales[is + 5] >> 4)   | ((scales[is + 1] >> 6) << 4);
+            }
+            float d1  = d * (float)sc1;
+            float dm1 = dmin * (float)m1;
+            float d2  = d * (float)sc2;
+            float dm2 = dmin * (float)m2;
+            unsigned char qb = qs[(j >> 1) + lane];
+            float av1 = ap[j + lane];
+            float av2 = ap[j + lane + 32];
+            sum += av1 * (d1 * (float)(qb & 0x0F) - dm1)
+                 + av2 * (d2 * (float)(qb >> 4)   - dm2);
+            is += 2;
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) C[(long long)m * N + n] = sum;
+}
+
+extern "C" __global__ void f1ux_q6_k_matmul(
+    const float* __restrict__ A,
+    const unsigned char* __restrict__ B,
+    float* __restrict__ C,
+    int M, int K, int N, int nb)
+{
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane    = threadIdx.x & 31;
+    int m = blockIdx.y;
+    int n = warp_id;
+    if (m >= M || n >= N) return;
+
+    const float* a_row = A + (long long)m * K;
+    const unsigned char* b_row = B + (long long)n * nb * 210;
+
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = b_row + b * 210;
+        const unsigned char* ql  = blk;
+        const unsigned char* qh  = blk + 128;
+        const signed char*   sc  = (const signed char*)(blk + 192);
+        unsigned short d_bits = (unsigned short)blk[208] | ((unsigned short)blk[209] << 8);
+        float d = f1ux_f16_to_f32(d_bits);
+        const float* ap = a_row + b * 256;
+
+        float bsum = 0.0f;
+        int is = lane >> 4;
+        for (int h = 0; h < 256; h += 128) {
+            const float* ap_h = ap + h;
+            unsigned char ql0 = ql[lane];
+            unsigned char ql3 = ql[lane + 32];
+            unsigned char qh0 = qh[lane];
+            int q1 = (int)((ql0 & 0xF) | (((qh0 >> 0) & 3) << 4)) - 32;
+            int q2 = (int)((ql3 & 0xF) | (((qh0 >> 2) & 3) << 4)) - 32;
+            int q3 = (int)((ql0 >> 4)  | (((qh0 >> 4) & 3) << 4)) - 32;
+            int q4 = (int)((ql3 >> 4)  | (((qh0 >> 6) & 3) << 4)) - 32;
+            bsum += ap_h[lane + 0]  * (float)sc[is + 0] * (float)q1
+                  + ap_h[lane + 32] * (float)sc[is + 2] * (float)q2
+                  + ap_h[lane + 64] * (float)sc[is + 4] * (float)q3
+                  + ap_h[lane + 96] * (float)sc[is + 6] * (float)q4;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+        sum += d * bsum;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) C[(long long)m * N + n] = sum;
+}
+)CUDA";
+
+static inline uint16_t f32_to_f16_bits(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t  exp  = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        return static_cast<uint16_t>(sign | (mant >> (14 - exp)));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
 struct CudaBackend {
-    bool initialized = false;
-    bool available   = false;
-    DynLib cuda_lib  = nullptr;
-    DynLib blas_lib  = nullptr;
-    void*  ctx       = nullptr;
-    void*  cublas_h  = nullptr;
+    bool initialized    = false;
+    bool available      = false;
+    bool quant_ready    = false;
+    DynLib cuda_lib     = nullptr;
+    DynLib blas_lib     = nullptr;
+    DynLib nvrtc_lib    = nullptr;
+    void*  ctx          = nullptr;
+    void*  cublas_h     = nullptr;
+    void*  cu_mod       = nullptr;
+    void*  fn_q8_0      = nullptr;
+    void*  fn_q4_k      = nullptr;
+    void*  fn_q6_k      = nullptr;
+
+    uint64_t d_scratch_a     = 0;
+    size_t   d_scratch_a_cap = 0;
+    uint64_t d_scratch_c     = 0;
+    size_t   d_scratch_c_cap = 0;
+    std::unordered_map<const void*, CudaCachedWeight> weight_cache;
 
     int (*cuInit)(unsigned int) = nullptr;
     int (*cuDeviceGetCount)(int*) = nullptr;
     int (*cuDeviceGet)(int*, int) = nullptr;
     int (*cuCtxCreate_v2)(void**, unsigned int, int) = nullptr;
+    int (*cuCtxSynchronize)(void) = nullptr;
     int (*cuMemAlloc_v2)(uint64_t*, size_t) = nullptr;
     int (*cuMemFree_v2)(uint64_t) = nullptr;
     int (*cuMemcpyHtoD_v2)(uint64_t, const void*, size_t) = nullptr;
     int (*cuMemcpyDtoH_v2)(void*, uint64_t, size_t) = nullptr;
+    int (*cuModuleLoadData)(void**, const void*) = nullptr;
+    int (*cuModuleGetFunction)(void**, void*, const char*) = nullptr;
+    int (*cuLaunchKernel)(void*, unsigned int, unsigned int, unsigned int,
+                          unsigned int, unsigned int, unsigned int,
+                          unsigned int, void*, void**, void**) = nullptr;
 
     int (*cublasCreate_v2)(void**) = nullptr;
     int (*cublasSgemm_v2)(void*, int, int, int, int, int,
                           const float*, const float*, int,
                           const float*, int, const float*, float*, int) = nullptr;
+    int (*cublasGemmEx)(void*, int, int, int, int, int,
+                        const void*, const void*, int, int,
+                        const void*, int, int,
+                        const void*, void*, int, int, int, int) = nullptr;
+
+    void init_quant_kernels() {
+        if (quant_ready) return;
+        cuModuleLoadData    = reinterpret_cast<decltype(cuModuleLoadData)>(dyn_sym(cuda_lib, "cuModuleLoadData"));
+        cuModuleGetFunction = reinterpret_cast<decltype(cuModuleGetFunction)>(dyn_sym(cuda_lib, "cuModuleGetFunction"));
+        cuLaunchKernel      = reinterpret_cast<decltype(cuLaunchKernel)>(dyn_sym(cuda_lib, "cuLaunchKernel"));
+        cuCtxSynchronize    = reinterpret_cast<decltype(cuCtxSynchronize)>(dyn_sym(cuda_lib, "cuCtxSynchronize"));
+        if (!cuModuleLoadData || !cuModuleGetFunction || !cuLaunchKernel || !cuCtxSynchronize) return;
+
+#if defined(_WIN32)
+        const char* nvrtc_names[] = {
+            "nvrtc64_120_0.dll", "nvrtc64_121_0.dll", "nvrtc64_122_0.dll",
+            "nvrtc64_123_0.dll", "nvrtc64_124_0.dll", "nvrtc64_125_0.dll",
+            "nvrtc64_126_0.dll", "nvrtc64_112_0.dll", "nvrtc64_110_0.dll"
+        };
+#else
+        const char* nvrtc_names[] = {"libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"};
+#endif
+        for (const char* nm : nvrtc_names) {
+            nvrtc_lib = dyn_open(nm);
+            if (nvrtc_lib) break;
+        }
+        if (!nvrtc_lib) return;
+
+        using fn_create  = int (*)(void**, const char*, const char*, int, const char**, const char**);
+        using fn_compile = int (*)(void*, int, const char* const*);
+        using fn_ptx_sz  = int (*)(void*, size_t*);
+        using fn_ptx     = int (*)(void*, char*);
+        using fn_destroy = int (*)(void**);
+
+        auto nvrtcCreateProgram  = reinterpret_cast<fn_create>(dyn_sym(nvrtc_lib, "nvrtcCreateProgram"));
+        auto nvrtcCompileProgram = reinterpret_cast<fn_compile>(dyn_sym(nvrtc_lib, "nvrtcCompileProgram"));
+        auto nvrtcGetPTXSize     = reinterpret_cast<fn_ptx_sz>(dyn_sym(nvrtc_lib, "nvrtcGetPTXSize"));
+        auto nvrtcGetPTX         = reinterpret_cast<fn_ptx>(dyn_sym(nvrtc_lib, "nvrtcGetPTX"));
+        auto nvrtcDestroyProgram = reinterpret_cast<fn_destroy>(dyn_sym(nvrtc_lib, "nvrtcDestroyProgram"));
+        if (!nvrtcCreateProgram || !nvrtcCompileProgram || !nvrtcGetPTXSize || !nvrtcGetPTX || !nvrtcDestroyProgram) return;
+
+        void* prog = nullptr;
+        if (nvrtcCreateProgram(&prog, kF1uxCudaQuantSrc, "f1ux_quant.cu", 0, nullptr, nullptr) != 0) return;
+        if (nvrtcCompileProgram(prog, 0, nullptr) != 0) {
+            nvrtcDestroyProgram(&prog);
+            return;
+        }
+        size_t ptx_sz = 0;
+        if (nvrtcGetPTXSize(prog, &ptx_sz) != 0 || ptx_sz == 0) {
+            nvrtcDestroyProgram(&prog);
+            return;
+        }
+        std::string ptx(ptx_sz, '\0');
+        nvrtcGetPTX(prog, &ptx[0]);
+        nvrtcDestroyProgram(&prog);
+
+        if (cuModuleLoadData(&cu_mod, ptx.c_str()) != 0) return;
+        if (cuModuleGetFunction(&fn_q8_0, cu_mod, "f1ux_q8_0_matmul") != 0) return;
+        if (cuModuleGetFunction(&fn_q4_k, cu_mod, "f1ux_q4_k_matmul") != 0) return;
+        if (cuModuleGetFunction(&fn_q6_k, cu_mod, "f1ux_q6_k_matmul") != 0) return;
+        quant_ready = true;
+    }
 
     void init_once() {
         if (initialized) return;
@@ -952,6 +1216,7 @@ struct CudaBackend {
         cuMemcpyDtoH_v2  = reinterpret_cast<decltype(cuMemcpyDtoH_v2)>(dyn_sym(cuda_lib, "cuMemcpyDtoH_v2"));
         cublasCreate_v2  = reinterpret_cast<decltype(cublasCreate_v2)>(dyn_sym(blas_lib, "cublasCreate_v2"));
         cublasSgemm_v2   = reinterpret_cast<decltype(cublasSgemm_v2)>(dyn_sym(blas_lib, "cublasSgemm_v2"));
+        cublasGemmEx     = reinterpret_cast<decltype(cublasGemmEx)>(dyn_sym(blas_lib, "cublasGemmEx"));
 
         if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuCtxCreate_v2 ||
             !cuMemAlloc_v2 || !cuMemFree_v2 || !cuMemcpyHtoD_v2 || !cuMemcpyDtoH_v2 ||
@@ -966,6 +1231,124 @@ struct CudaBackend {
         if (cuCtxCreate_v2(&ctx, 0, dev) != 0) return;
         if (cublasCreate_v2(&cublas_h) != 0) return;
         available = true;
+        init_quant_kernels();
+    }
+
+    bool ensure_scratch(size_t szA, size_t szC) {
+        if (szA > d_scratch_a_cap) {
+            if (d_scratch_a) cuMemFree_v2(d_scratch_a);
+            d_scratch_a = 0;
+            d_scratch_a_cap = 0;
+            if (cuMemAlloc_v2(&d_scratch_a, szA) != 0) return false;
+            d_scratch_a_cap = szA;
+        }
+        if (szC > d_scratch_c_cap) {
+            if (d_scratch_c) cuMemFree_v2(d_scratch_c);
+            d_scratch_c = 0;
+            d_scratch_c_cap = 0;
+            if (cuMemAlloc_v2(&d_scratch_c, szC) != 0) return false;
+            d_scratch_c_cap = szC;
+        }
+        return true;
+    }
+
+    uint64_t get_or_upload_raw(const void* b_data, size_t b_bytes) {
+        auto it = weight_cache.find(b_data);
+        if (it != weight_cache.end() && it->second.bytes == b_bytes && it->second.kind == 0) {
+            return it->second.d_ptr;
+        }
+        uint64_t d_ptr = 0;
+        if (cuMemAlloc_v2(&d_ptr, b_bytes) != 0) return 0;
+        if (cuMemcpyHtoD_v2(d_ptr, b_data, b_bytes) != 0) {
+            cuMemFree_v2(d_ptr);
+            return 0;
+        }
+        weight_cache[b_data] = {d_ptr, b_bytes, 0};
+        return d_ptr;
+    }
+
+    bool matmul_quant(int quant_type, const float* A, const void* b_data, size_t b_bytes,
+                      float* C, int64_t M, int64_t K, int64_t N, int64_t nb) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available) return false;
+
+        const size_t szA = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
+        const size_t szC = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+
+        /* Path A: Direct compressed Q8_0 / Q4_K / Q6_K kernel in VRAM (fits 3B in 1.98 GB) */
+        if (quant_ready) {
+            void* kfn = (quant_type == 0) ? fn_q8_0 : ((quant_type == 1) ? fn_q4_k : fn_q6_k);
+            const uint64_t dB = get_or_upload_raw(b_data, b_bytes);
+            if (kfn && dB && ensure_scratch(szA, szC)) {
+                if (cuMemcpyHtoD_v2(d_scratch_a, A, szA) == 0) {
+                    int m_i = static_cast<int>(M), k_i = static_cast<int>(K),
+                        n_i = static_cast<int>(N), nb_i = static_cast<int>(nb);
+                    uint64_t dA = d_scratch_a, dB_arg = dB, dC = d_scratch_c;
+                    void* params[] = {&dA, &dB_arg, &dC, &m_i, &k_i, &n_i, &nb_i};
+                    const unsigned int warps_per_block = 4;
+                    const unsigned int block_x = warps_per_block * 32;
+                    const unsigned int grid_x  = static_cast<unsigned int>((N + warps_per_block - 1) / warps_per_block);
+                    const unsigned int grid_y  = static_cast<unsigned int>(M);
+                    if (cuLaunchKernel(kfn, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, params, nullptr) == 0 &&
+                        cuCtxSynchronize() == 0 &&
+                        cuMemcpyDtoH_v2(C, d_scratch_c, szC) == 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        /* Path B: Fallback to cached FP16 weights + cublasGemmEx (for <=1.5B when NVRTC unavailable) */
+        if (cublasGemmEx) {
+            auto it = weight_cache.find(b_data);
+            uint64_t dB16 = 0;
+            const size_t f16_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
+            if (it != weight_cache.end() && it->second.bytes == f16_bytes && it->second.kind == 1) {
+                dB16 = it->second.d_ptr;
+            } else {
+                F1uxTensor* b_f32 = (quant_type == 0)
+                    ? f1ux_dequant_q8_0(b_data, static_cast<int64_t>(b_bytes), N, K)
+                    : ((quant_type == 1)
+                        ? f1ux_dequant_q4_k(b_data, static_cast<int64_t>(b_bytes), N, K)
+                        : f1ux_dequant_q6_k(b_data, static_cast<int64_t>(b_bytes), N, K));
+                if (b_f32) {
+                    std::vector<uint16_t> h16(static_cast<size_t>(N) * static_cast<size_t>(K));
+                    for (size_t i = 0; i < h16.size(); ++i) h16[i] = f32_to_f16_bits(b_f32->data[i]);
+                    f1ux_tensor_destroy(b_f32);
+                    if (cuMemAlloc_v2(&dB16, f16_bytes) == 0) {
+                        if (cuMemcpyHtoD_v2(dB16, h16.data(), f16_bytes) == 0) {
+                            weight_cache[b_data] = {dB16, f16_bytes, 1};
+                        } else {
+                            cuMemFree_v2(dB16);
+                            dB16 = 0;
+                        }
+                    }
+                }
+            }
+            const size_t a16_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
+            if (dB16 && ensure_scratch(a16_bytes, szC)) {
+                std::vector<uint16_t> a16(static_cast<size_t>(M) * static_cast<size_t>(K));
+                for (size_t i = 0; i < a16.size(); ++i) a16[i] = f32_to_f16_bits(A[i]);
+                if (cuMemcpyHtoD_v2(d_scratch_a, a16.data(), a16_bytes) == 0) {
+                    const float alpha = 1.0f, beta = 0.0f;
+                    /* Row-major A[M,K] * B[N,K]^T -> Column-major B16^T[N,K]^T * A16[K,M] = C[N,M] */
+                    /* CUDA_R_16F = 2, CUDA_R_32F = 0, CUBLAS_OP_T = 1, CUBLAS_OP_N = 0, CUBLAS_COMPUTE_32F = 68 */
+                    if (cublasGemmEx(cublas_h, 1, 0,
+                                     static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+                                     &alpha,
+                                     reinterpret_cast<const void*>(dB16), 2, static_cast<int>(K),
+                                     reinterpret_cast<const void*>(d_scratch_a), 2, static_cast<int>(K),
+                                     &beta,
+                                     reinterpret_cast<void*>(d_scratch_c), 0, static_cast<int>(N),
+                                     68, -1) == 0 &&
+                        cuMemcpyDtoH_v2(C, d_scratch_c, szC) == 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     bool matmul_2d(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
@@ -975,28 +1358,25 @@ struct CudaBackend {
         const size_t szA = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float);
         const size_t szB = static_cast<size_t>(K) * static_cast<size_t>(N) * sizeof(float);
         const size_t szC = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
-        uint64_t dA = 0, dB = 0, dC = 0;
-        if (cuMemAlloc_v2(&dA, szA) != 0) return false;
-        if (cuMemAlloc_v2(&dB, szB) != 0) { cuMemFree_v2(dA); return false; }
-        if (cuMemAlloc_v2(&dC, szC) != 0) { cuMemFree_v2(dA); cuMemFree_v2(dB); return false; }
+        uint64_t dB = 0;
+        if (!ensure_scratch(szA, szC)) return false;
+        if (cuMemAlloc_v2(&dB, szB) != 0) return false;
 
-        bool ok = (cuMemcpyHtoD_v2(dA, A, szA) == 0) && (cuMemcpyHtoD_v2(dB, B, szB) == 0);
+        bool ok = (cuMemcpyHtoD_v2(d_scratch_a, A, szA) == 0) && (cuMemcpyHtoD_v2(dB, B, szB) == 0);
         if (ok) {
             const float alpha = 1.0f, beta = 0.0f;
             ok = (cublasSgemm_v2(cublas_h, 0, 0,
                                  static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
                                  &alpha,
                                  reinterpret_cast<const float*>(dB), static_cast<int>(N),
-                                 reinterpret_cast<const float*>(dA), static_cast<int>(K),
+                                 reinterpret_cast<const float*>(d_scratch_a), static_cast<int>(K),
                                  &beta,
-                                 reinterpret_cast<float*>(dC), static_cast<int>(N)) == 0);
+                                 reinterpret_cast<float*>(d_scratch_c), static_cast<int>(N)) == 0);
         }
         if (ok) {
-            ok = (cuMemcpyDtoH_v2(C, dC, szC) == 0);
+            ok = (cuMemcpyDtoH_v2(C, d_scratch_c, szC) == 0);
         }
-        cuMemFree_v2(dA);
         cuMemFree_v2(dB);
-        cuMemFree_v2(dC);
         return ok;
     }
 };
@@ -2723,9 +3103,19 @@ F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_
     const int64_t row_bytes = nb * 34;
     if (b_bytes < out_features * row_bytes) return nullptr;
 
-    /* If GPU (CUDA/ROCm) is active, dequantize weight matrix and run cuBLAS/rocBLAS SGEMM */
+    /* On CUDA: run directly on compressed VRAM-cached weights (no F32 unpack!) */
     const int dev = g_active_device.load(std::memory_order_relaxed);
-    if (dev == F1UX_DEVICE_CUDA || dev == F1UX_DEVICE_ROCM) {
+    if (dev == F1UX_DEVICE_CUDA) {
+        F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
+        if (out) {
+            if (g_cuda.matmul_quant(0, a->data, b_data, static_cast<size_t>(b_bytes),
+                                    out->data, M, K, out_features, nb)) {
+                return out;
+            }
+            f1ux_tensor_destroy(out);
+        }
+    }
+    if (dev == F1UX_DEVICE_ROCM) {
         F1uxTensor* b_f32 = f1ux_dequant_q8_0(b_data, b_bytes, out_features, K);
         if (b_f32) {
             F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);
@@ -2790,7 +3180,17 @@ F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_
     if (b_bytes < out_features * row_bytes) return nullptr;
 
     const int dev = g_active_device.load(std::memory_order_relaxed);
-    if (dev == F1UX_DEVICE_CUDA || dev == F1UX_DEVICE_ROCM) {
+    if (dev == F1UX_DEVICE_CUDA) {
+        F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
+        if (out) {
+            if (g_cuda.matmul_quant(1, a->data, b_data, static_cast<size_t>(b_bytes),
+                                    out->data, M, K, out_features, nb)) {
+                return out;
+            }
+            f1ux_tensor_destroy(out);
+        }
+    }
+    if (dev == F1UX_DEVICE_ROCM) {
         F1uxTensor* b_f32 = f1ux_dequant_q4_k(b_data, b_bytes, out_features, K);
         if (b_f32) {
             F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);
@@ -2925,7 +3325,17 @@ F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_
     if (b_bytes < out_features * row_bytes) return nullptr;
 
     const int dev = g_active_device.load(std::memory_order_relaxed);
-    if (dev == F1UX_DEVICE_CUDA || dev == F1UX_DEVICE_ROCM) {
+    if (dev == F1UX_DEVICE_CUDA) {
+        F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
+        if (out) {
+            if (g_cuda.matmul_quant(2, a->data, b_data, static_cast<size_t>(b_bytes),
+                                    out->data, M, K, out_features, nb)) {
+                return out;
+            }
+            f1ux_tensor_destroy(out);
+        }
+    }
+    if (dev == F1UX_DEVICE_ROCM) {
         F1uxTensor* b_f32 = f1ux_dequant_q6_k(b_data, b_bytes, out_features, K);
         if (b_f32) {
             F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);

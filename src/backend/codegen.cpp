@@ -2568,6 +2568,11 @@ private:
         add("f1ux_embedding_new",      {tns, i64},        tns);
         add("f1ux_tensor_argmax",      {tns},             i64);
         add("f1ux_load_safetensors",   {ptr, ptr},        tns);
+        add("f1ux_kv_cache_update",    {tns, i64, tns},   vd);
+        add("f1ux_attention_step",     {tns, tns, tns, i64, i64, i64, i64}, tns);
+        add("f1ux_tokenizer_load",     {ptr},             ptr);
+        add("f1ux_tokenizer_encode",   {ptr, ptr, ptr},   F1uxType::make_slice(i64));
+        add("f1ux_tokenizer_decode",   {ptr, i64},        st);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
@@ -2919,10 +2924,18 @@ private:
                             e.inferred_type = F1uxType::make(TypeKind::Str);
                         } else if (e.op == "argmax") {
                             e.inferred_type = F1uxType::make(TypeKind::I64);
+                        } else if (e.op == "tokenizer_load") {
+                            e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                        } else if (e.op == "tokenizer_encode") {
+                            e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::I64));
+                        } else if (e.op == "tokenizer_decode") {
+                            e.inferred_type = F1uxType::make(TypeKind::Str);
+                        } else if (e.op == "kv_cache_update") {
+                            e.inferred_type = F1uxType::make(TypeKind::Void);
                         } else if (e.op == "add" || e.op == "mul" || e.op == "scale" ||
                                    e.op == "transpose" || e.op == "silu" || e.op == "rms_norm" ||
                                    e.op == "softmax" || e.op == "rope" || e.op == "embedding" ||
-                                   e.op == "load_safetensors") {
+                                   e.op == "load_safetensors" || e.op == "attention_step") {
                             e.inferred_type = F1uxType::make_tensor({});
                         } else if (e.op == "zeros" || e.op == "ones" || e.op == "randn") {
                             std::vector<int64_t> dims;
@@ -4932,7 +4945,9 @@ private:
                 if (e.op == "add" || e.op == "mul" || e.op == "scale" || e.op == "transpose" ||
                     e.op == "silu" || e.op == "rms_norm" || e.op == "softmax" ||
                     e.op == "rope" || e.op == "embedding" || e.op == "argmax" ||
-                    e.op == "load_safetensors") {
+                    e.op == "load_safetensors" || e.op == "kv_cache_update" ||
+                    e.op == "attention_step" || e.op == "tokenizer_load" ||
+                    e.op == "tokenizer_encode" || e.op == "tokenizer_decode") {
                     if (e.op == "add") e.str_val = "f1ux_tensor_add_new";
                     else if (e.op == "mul") e.str_val = "f1ux_tensor_mul_new";
                     else if (e.op == "scale") e.str_val = "f1ux_tensor_scale_new";
@@ -4943,7 +4958,12 @@ private:
                     else if (e.op == "rope") e.str_val = "f1ux_rope_new";
                     else if (e.op == "embedding") e.str_val = "f1ux_embedding_new";
                     else if (e.op == "argmax") e.str_val = "f1ux_tensor_argmax";
-                    else e.str_val = "f1ux_load_safetensors";
+                    else if (e.op == "load_safetensors") e.str_val = "f1ux_load_safetensors";
+                    else if (e.op == "kv_cache_update") e.str_val = "f1ux_kv_cache_update";
+                    else if (e.op == "attention_step") e.str_val = "f1ux_attention_step";
+                    else if (e.op == "tokenizer_load") e.str_val = "f1ux_tokenizer_load";
+                    else if (e.op == "tokenizer_encode") e.str_val = "f1ux_tokenizer_encode";
+                    else e.str_val = "f1ux_tokenizer_decode";
                     return emit_call(e, agg_dest_off, err);
                 }
             }

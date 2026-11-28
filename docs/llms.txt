@@ -82,8 +82,12 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 
 ### `import ml`
 - `ml.zeros([d0])` / `ml.zeros([d0, d1])` / `ml.randn([d0, d1])`
-- `a @ b` (matrix multiplication, static shape check `E002`, AVX2/FMA)
+- `a @ b` (matrix multiplication, static shape check `E002`, AVX2/FMA/SSE2 or CUDA/ROCm)
 - Indexing: `t[i][j]`
+- Device: `ml.has_cuda() -> bool`, `ml.has_rocm() -> bool`, `ml.set_device("cpu"|"cuda"|"rocm"|"auto") -> bool`, `ml.device() -> str`
+- Transformer / LLM ops: `ml.add(a, b)`, `ml.mul(a, b)`, `ml.scale(a, s)`, `ml.transpose(a)`, `ml.silu(a)`, `ml.rms_norm(x, w, eps)`, `ml.softmax(a)`, `ml.rope(x, pos, theta)`, `ml.embedding(table, id)`, `ml.argmax(a) -> i64`
+- KV-cache & GQA: `ml.kv_cache_update(cache, pos, vec)`, `ml.attention_step(q, k_cache, v_cache, pos, n_q_heads, n_kv_heads, head_dim)`
+- Weights & Tokenizer: `ml.load_safetensors(path, tensor_name)`, `ml.tokenizer_load(path) -> ptr[void]`, `ml.tokenizer_encode(tok, text, arena) -> slice[i64]`, `ml.tokenizer_decode(tok, id) -> str`
 
 ### `import gfx` and `import input`
 - `let win = gfx.Window(title: str, width: i32, height: i32)`

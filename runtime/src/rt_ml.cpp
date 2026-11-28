@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -2027,6 +2028,270 @@ F1uxTensor* f1ux_load_safetensors(const char* path, const char* tensor_name) {
 
     std::fclose(f);
     return tensor;
+}
+
+/* ============================================================================
+ * KV-cache, Grouped-Query Attention (GQA) & Byte-level BPE Tokenizer
+ * ============================================================================ */
+
+void f1ux_kv_cache_update(F1uxTensor* cache, int64_t pos, const F1uxTensor* vec) {
+    if (!is_valid_f32_tensor(cache) || !is_valid_f32_tensor(vec) || cache->ndim != 2) return;
+    const int64_t max_seq = cache->shape[0];
+    const int64_t kv_dim  = cache->shape[1];
+    if (pos < 0 || pos >= max_seq || vec->numel < kv_dim) return;
+    std::memcpy(cache->data + pos * kv_dim, vec->data, static_cast<size_t>(kv_dim) * sizeof(float));
+}
+
+F1uxTensor* f1ux_attention_step(const F1uxTensor* q,
+                                const F1uxTensor* k_cache,
+                                const F1uxTensor* v_cache,
+                                int64_t pos,
+                                int64_t num_q_heads,
+                                int64_t num_kv_heads,
+                                int64_t head_dim) {
+    if (!is_valid_f32_tensor(q) || !is_valid_f32_tensor(k_cache) || !is_valid_f32_tensor(v_cache)) return nullptr;
+    if (pos < 0 || num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0) return nullptr;
+    if (k_cache->ndim != 2 || v_cache->ndim != 2 || pos >= k_cache->shape[0] || pos >= v_cache->shape[0]) return nullptr;
+    const int64_t q_dim  = num_q_heads * head_dim;
+    const int64_t kv_dim = num_kv_heads * head_dim;
+    if (q->numel < q_dim || k_cache->shape[1] < kv_dim || v_cache->shape[1] < kv_dim) return nullptr;
+
+    F1uxTensor* out = f1ux_tensor_create_2d(1, q_dim);
+    if (!out) return nullptr;
+
+    const int64_t seq_len = pos + 1;
+    const int64_t kv_mul  = std::max<int64_t>(1, num_q_heads / num_kv_heads);
+    const float   scale   = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> scores(static_cast<size_t>(seq_len));
+
+    for (int64_t h = 0; h < num_q_heads; ++h) {
+        const int64_t kv_h = h / kv_mul;
+        const float* q_ptr = q->data + h * head_dim;
+        float*       o_ptr = out->data + h * head_dim;
+
+        float max_s = -std::numeric_limits<float>::infinity();
+        for (int64_t t = 0; t < seq_len; ++t) {
+            const float* k_ptr = k_cache->data + t * kv_dim + kv_h * head_dim;
+            const float s = dispatch_vec_dot(q_ptr, k_ptr, head_dim) * scale;
+            scores[static_cast<size_t>(t)] = s;
+            if (s > max_s) max_s = s;
+        }
+
+        double sum = 0.0;
+        for (int64_t t = 0; t < seq_len; ++t) {
+            const float e = std::exp(scores[static_cast<size_t>(t)] - max_s);
+            scores[static_cast<size_t>(t)] = e;
+            sum += static_cast<double>(e);
+        }
+        const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+
+        std::memset(o_ptr, 0, static_cast<size_t>(head_dim) * sizeof(float));
+        for (int64_t t = 0; t < seq_len; ++t) {
+            const float w = scores[static_cast<size_t>(t)] * inv;
+            const float* v_ptr = v_cache->data + t * kv_dim + kv_h * head_dim;
+            for (int64_t d = 0; d < head_dim; ++d) {
+                o_ptr[d] += w * v_ptr[d];
+            }
+        }
+    }
+    return out;
+}
+
+} // extern "C"
+
+namespace {
+
+struct F1uxTokenizer {
+    std::unordered_map<std::string, int64_t> vocab;
+    std::vector<std::string> id_to_tok;
+    std::unordered_map<std::string, int64_t> merges; /* "a\tb" -> rank */
+    std::string byte_to_cp[256];
+    std::unordered_map<std::string, uint8_t> cp_to_byte;
+};
+
+static std::string utf8_from_cp(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+static void init_gpt2_byte_map(F1uxTokenizer* tok) {
+    bool is_direct[256] = {};
+    for (int b = 33; b <= 126; ++b) is_direct[b] = true;
+    for (int b = 161; b <= 172; ++b) is_direct[b] = true;
+    for (int b = 174; b <= 255; ++b) is_direct[b] = true;
+    uint32_t extra = 256;
+    for (int b = 0; b < 256; ++b) {
+        const uint32_t cp = is_direct[b] ? static_cast<uint32_t>(b) : extra++;
+        tok->byte_to_cp[b] = utf8_from_cp(cp);
+        tok->cp_to_byte[tok->byte_to_cp[b]] = static_cast<uint8_t>(b);
+    }
+}
+
+static std::string parse_json_str(const std::string& src, size_t& pos) {
+    std::string out;
+    if (pos >= src.size() || src[pos] != '"') return out;
+    ++pos;
+    while (pos < src.size()) {
+        char c = src[pos++];
+        if (c == '"') break;
+        if (c == '\\' && pos < src.size()) {
+            char esc = src[pos++];
+            if (esc == 'n') out.push_back('\n');
+            else if (esc == 'r') out.push_back('\r');
+            else if (esc == 't') out.push_back('\t');
+            else if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
+            else if (esc == 'u' && pos + 4 <= src.size()) {
+                uint32_t cp = static_cast<uint32_t>(std::strtoul(src.substr(pos, 4).c_str(), nullptr, 16));
+                pos += 4;
+                out += utf8_from_cp(cp);
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+extern "C" {
+
+void* f1ux_tokenizer_load(const char* path) {
+    if (!path) return nullptr;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return nullptr;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { std::fclose(f); return nullptr; }
+    std::string json(static_cast<size_t>(sz), '\0');
+    std::fread(&json[0], 1, static_cast<size_t>(sz), f);
+    std::fclose(f);
+
+    auto* tok = new F1uxTokenizer();
+    init_gpt2_byte_map(tok);
+
+    /* Parse "vocab": { "token": id, ... } */
+    const size_t vp = json.find("\"vocab\"");
+    if (vp != std::string::npos) {
+        size_t p = json.find('{', vp);
+        if (p != std::string::npos) {
+            ++p;
+            while (p < json.size() && json[p] != '}') {
+                while (p < json.size() && json[p] != '"' && json[p] != '}') ++p;
+                if (p >= json.size() || json[p] == '}') break;
+                std::string t = parse_json_str(json, p);
+                while (p < json.size() && json[p] != ':') ++p;
+                if (p < json.size()) ++p;
+                while (p < json.size() && (json[p] < '0' || json[p] > '9')) ++p;
+                char* nxt = nullptr;
+                const int64_t id = std::strtoll(json.c_str() + p, &nxt, 10);
+                p = static_cast<size_t>(nxt - json.c_str());
+                tok->vocab[t] = id;
+                if (id >= 0) {
+                    if (static_cast<size_t>(id) >= tok->id_to_tok.size()) {
+                        tok->id_to_tok.resize(static_cast<size_t>(id) + 1);
+                    }
+                    tok->id_to_tok[static_cast<size_t>(id)] = std::move(t);
+                }
+            }
+        }
+    }
+
+    /* Parse "merges": [ "a b", ... ] */
+    const size_t mp = json.find("\"merges\"");
+    if (mp != std::string::npos) {
+        size_t p = json.find('[', mp);
+        if (p != std::string::npos) {
+            ++p;
+            int64_t rank = 0;
+            while (p < json.size() && json[p] != ']') {
+                while (p < json.size() && json[p] != '"' && json[p] != ']') ++p;
+                if (p >= json.size() || json[p] == ']') break;
+                std::string m = parse_json_str(json, p);
+                const size_t sp = m.find(' ');
+                if (sp != std::string::npos) {
+                    tok->merges[m.substr(0, sp) + "\t" + m.substr(sp + 1)] = rank++;
+                }
+            }
+        }
+    }
+    return tok;
+}
+
+F1uxSlice f1ux_tokenizer_encode(void* tok_ptr, const char* text, F1uxArena* arena) {
+    if (!tok_ptr || !text) return {nullptr, 0};
+    auto* tok = static_cast<F1uxTokenizer*>(tok_ptr);
+    std::vector<std::string> pieces;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+        pieces.push_back(tok->byte_to_cp[*p]);
+    }
+    while (pieces.size() > 1) {
+        int64_t best_rank = std::numeric_limits<int64_t>::max();
+        size_t best_idx = pieces.size();
+        for (size_t i = 0; i + 1 < pieces.size(); ++i) {
+            auto it = tok->merges.find(pieces[i] + "\t" + pieces[i + 1]);
+            if (it != tok->merges.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx == pieces.size()) break;
+        pieces[best_idx] += pieces[best_idx + 1];
+        pieces.erase(pieces.begin() + static_cast<ptrdiff_t>(best_idx + 1));
+    }
+
+    std::vector<int64_t> ids;
+    ids.reserve(pieces.size());
+    for (const auto& pc : pieces) {
+        auto it = tok->vocab.find(pc);
+        if (it != tok->vocab.end()) {
+            ids.push_back(it->second);
+        }
+    }
+
+    const size_t bytes = ids.size() * sizeof(int64_t);
+    int64_t* buf = arena
+        ? static_cast<int64_t*>(f1ux_arena_alloc_aligned(arena, bytes > 0 ? bytes : 8, 8))
+        : static_cast<int64_t*>(std::malloc(bytes > 0 ? bytes : 8));
+    if (!buf) return {nullptr, 0};
+    if (!ids.empty()) std::memcpy(buf, ids.data(), bytes);
+    return {buf, static_cast<int64_t>(ids.size())};
+}
+
+F1uxStr f1ux_tokenizer_decode(void* tok_ptr, int64_t token_id) {
+    if (!tok_ptr || token_id < 0) return {nullptr, 0};
+    auto* tok = static_cast<F1uxTokenizer*>(tok_ptr);
+    if (static_cast<size_t>(token_id) >= tok->id_to_tok.size()) return {nullptr, 0};
+    const std::string& raw = tok->id_to_tok[static_cast<size_t>(token_id)];
+    std::string decoded;
+    for (size_t i = 0; i < raw.size();) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        const size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+        const std::string ch = raw.substr(i, std::min(len, raw.size() - i));
+        auto it = tok->cp_to_byte.find(ch);
+        if (it != tok->cp_to_byte.end()) {
+            decoded.push_back(static_cast<char>(it->second));
+        } else {
+            decoded += ch;
+        }
+        i += len;
+    }
+    char* buf = static_cast<char*>(std::malloc(decoded.size() + 1));
+    if (!buf) return {nullptr, 0};
+    if (!decoded.empty()) std::memcpy(buf, decoded.data(), decoded.size());
+    buf[decoded.size()] = '\0';
+    return {buf, static_cast<int64_t>(decoded.size())};
 }
 
 } // extern "C"

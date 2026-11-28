@@ -181,6 +181,16 @@ F1UX_API F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_i
 F1UX_API int64_t     f1ux_tensor_argmax(const F1uxTensor* a);
 F1UX_API F1uxTensor* f1ux_load_safetensors(const char* path, const char* tensor_name);
 
+/* KV-cache, Grouped-Query Attention & Byte-level BPE Tokenizer */
+F1UX_API void        f1ux_kv_cache_update(F1uxTensor* cache, int64_t pos, const F1uxTensor* vec);
+F1UX_API F1uxTensor* f1ux_attention_step(const F1uxTensor* q,
+                                         const F1uxTensor* k_cache,
+                                         const F1uxTensor* v_cache,
+                                         int64_t pos,
+                                         int64_t num_q_heads,
+                                         int64_t num_kv_heads,
+                                         int64_t head_dim);
+
 /* ============================================================================
  * 4. rt_gfx: Sokol-окно, батч-рендерер 2D/UI, 3D-камера/меши и ввод
  * ============================================================================ */
@@ -484,6 +494,10 @@ typedef struct F1uxSlice {
     void*   data;
     int64_t len;
 } F1uxSlice;
+
+F1UX_API void*       f1ux_tokenizer_load(const char* path);
+F1UX_API F1uxSlice   f1ux_tokenizer_encode(void* tok, const char* text, F1uxArena* arena);
+F1UX_API F1uxStr     f1ux_tokenizer_decode(void* tok, int64_t token_id);
 
 typedef void (*F1uxThreadFn)(void* arg);
 

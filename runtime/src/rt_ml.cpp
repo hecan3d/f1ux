@@ -4,10 +4,12 @@
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -2394,6 +2396,298 @@ static void dequant_row_q4_k(const uint8_t* src, float* dst, int64_t k) {
     }
 }
 
+/* ============================================================================
+ * Persistent ThreadPool & AVX2+FMA Quantized Kernels (Q8_0 / Q4_K / Q6_K)
+ * ============================================================================ */
+
+} // extern "C"
+
+namespace {
+
+class F1uxThreadPool {
+public:
+    F1uxThreadPool() {
+        const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
+        const int64_t n  = (hw > 1) ? (hw - 1) : 0;
+        workers_.reserve(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~F1uxThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    int64_t thread_count() const {
+        return static_cast<int64_t>(workers_.size()) + 1;
+    }
+
+    template <typename Fn>
+    void parallel_for(int64_t total, Fn&& fn) {
+        if (total <= 0) return;
+        if (workers_.empty() || total < 64) {
+            fn(0, total);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(call_mtx_);
+        const int64_t nthreads = static_cast<int64_t>(workers_.size()) + 1;
+        const int64_t chunk    = std::max<int64_t>(8, total / (nthreads * 4));
+        std::function<void(int64_t, int64_t)> wrapper = [&](int64_t s, int64_t e) { fn(s, e); };
+        {
+            std::lock_guard<std::mutex> qlk(mtx_);
+            task_      = &wrapper;
+            total_     = total;
+            chunk_     = chunk;
+            next_.store(0, std::memory_order_relaxed);
+            remaining_ = static_cast<int>(nthreads);
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        drain_chunks(wrapper);
+        std::unique_lock<std::mutex> qlk(mtx_);
+        if (--remaining_ == 0) {
+            task_ = nullptr;
+            cv_done_.notify_all();
+        } else {
+            cv_done_.wait(qlk, [this]() { return remaining_ == 0; });
+            task_ = nullptr;
+        }
+    }
+
+private:
+    void drain_chunks(const std::function<void(int64_t, int64_t)>& fn) {
+        for (;;) {
+            const int64_t s = next_.fetch_add(chunk_, std::memory_order_relaxed);
+            if (s >= total_) break;
+            const int64_t e = std::min<int64_t>(total_, s + chunk_);
+            fn(s, e);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t my_gen = 0;
+        for (;;) {
+            const std::function<void(int64_t, int64_t)>* cur = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_work_.wait(lk, [this, my_gen]() { return stop_ || gen_ != my_gen; });
+                if (stop_) return;
+                my_gen = gen_;
+                cur    = task_;
+            }
+            if (cur) {
+                drain_chunks(*cur);
+            }
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (--remaining_ == 0) {
+                cv_done_.notify_all();
+            }
+        }
+    }
+
+    std::mutex call_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    const std::function<void(int64_t, int64_t)>* task_ = nullptr;
+    int64_t  total_     = 0;
+    int64_t  chunk_     = 1;
+    std::atomic<int64_t> next_{0};
+    int      remaining_ = 0;
+    uint64_t gen_       = 0;
+    bool     stop_      = false;
+};
+
+F1uxThreadPool& get_ml_pool() {
+    static F1uxThreadPool pool;
+    return pool;
+}
+
+static inline float f16_to_f32_fast(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t  e = 127 - 14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+#if F1UX_ARCH_X86
+F1UX_TARGET_AVX2
+float q8_0_row_dot_avx2(const float* a_row, const uint8_t* b_row, int64_t nb) {
+    float sum = 0.0f;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = b_row + b * 34;
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, blk, 2);
+        const float d = f16_to_f32_fast(d_bits);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        const float*  ap = a_row + b * 32;
+
+        __m256 acc = _mm256_setzero_ps();
+        for (int i = 0; i < 32; i += 8) {
+            const __m128i q8   = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + i));
+            const __m256i q32  = _mm256_cvtepi8_epi32(q8);
+            const __m256  qf   = _mm256_cvtepi32_ps(q32);
+            const __m256  af   = _mm256_loadu_ps(ap + i);
+            acc = _mm256_fmadd_ps(af, qf, acc);
+        }
+        sum += d * hsum_avx2(acc);
+    }
+    _mm256_zeroupper();
+    return sum;
+}
+
+F1UX_TARGET_AVX2
+float q4_k_row_dot_avx2(const float* a_row, const uint8_t* b_row, int64_t nb) {
+    float sum = 0.0f;
+    const __m256i mask_lo = _mm256_set1_epi32(0x0F);
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = b_row + b * 144;
+        uint16_t d_bits = 0, dmin_bits = 0;
+        std::memcpy(&d_bits, blk, 2);
+        std::memcpy(&dmin_bits, blk + 2, 2);
+        const float d    = f16_to_f32_fast(d_bits);
+        const float dmin = f16_to_f32_fast(dmin_bits);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qs     = blk + 16;
+        const float*   ap     = a_row + b * 256;
+
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+            if (is < 4) {
+                sc1 = scales[is] & 63;     m1 = scales[is + 4] & 63;
+                sc2 = scales[is + 1] & 63; m2 = scales[is + 5] & 63;
+            } else {
+                sc1 = static_cast<uint8_t>((scales[is + 4] & 0x0F) | ((scales[is - 4] >> 6) << 4));
+                m1  = static_cast<uint8_t>((scales[is + 4] >> 4)   | ((scales[is] >> 6) << 4));
+                sc2 = static_cast<uint8_t>((scales[is + 5] & 0x0F) | ((scales[is - 3] >> 6) << 4));
+                m2  = static_cast<uint8_t>((scales[is + 5] >> 4)   | ((scales[is + 1] >> 6) << 4));
+            }
+            const float d1  = d * static_cast<float>(sc1);
+            const float dm1 = dmin * static_cast<float>(m1);
+            const float d2  = d * static_cast<float>(sc2);
+            const float dm2 = dmin * static_cast<float>(m2);
+            const uint8_t* q = qs + (j / 2);
+
+            __m256 acc_s1 = _mm256_setzero_ps();
+            __m256 acc_s2 = _mm256_setzero_ps();
+            __m256 acc_a1 = _mm256_setzero_ps();
+            __m256 acc_a2 = _mm256_setzero_ps();
+
+            for (int l = 0; l < 32; l += 8) {
+                const __m128i q8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + l));
+                const __m256i q32 = _mm256_cvtepu8_epi32(q8);
+                const __m256  qf1 = _mm256_cvtepi32_ps(_mm256_and_si256(q32, mask_lo));
+                const __m256  qf2 = _mm256_cvtepi32_ps(_mm256_srli_epi32(q32, 4));
+                const __m256  av1 = _mm256_loadu_ps(ap + j + l);
+                const __m256  av2 = _mm256_loadu_ps(ap + j + l + 32);
+
+                acc_s1 = _mm256_fmadd_ps(av1, qf1, acc_s1);
+                acc_a1 = _mm256_add_ps(acc_a1, av1);
+                acc_s2 = _mm256_fmadd_ps(av2, qf2, acc_s2);
+                acc_a2 = _mm256_add_ps(acc_a2, av2);
+            }
+            sum += (d1 * hsum_avx2(acc_s1) - dm1 * hsum_avx2(acc_a1))
+                 + (d2 * hsum_avx2(acc_s2) - dm2 * hsum_avx2(acc_a2));
+            is += 2;
+        }
+    }
+    _mm256_zeroupper();
+    return sum;
+}
+
+F1UX_TARGET_AVX2
+float q6_k_row_dot_avx2(const float* a_row, const uint8_t* b_row, int64_t nb) {
+    float sum = 0.0f;
+    const __m256i mask_lo4 = _mm256_set1_epi32(0x0F);
+    const __m256i mask_lo2 = _mm256_set1_epi32(0x03);
+    const __m256i bias32   = _mm256_set1_epi32(32);
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = b_row + b * 210;
+        const uint8_t* ql  = blk;
+        const uint8_t* qh  = blk + 128;
+        const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, blk + 208, 2);
+        const float d = f16_to_f32_fast(d_bits);
+        const float* ap = a_row + b * 256;
+
+        float bsum = 0.0f;
+        for (int h = 0; h < 256; h += 128) {
+            const float* ap_h = ap + h;
+            for (int is = 0; is < 2; ++is) {
+                const int l_base = is * 16;
+                __m256 a1 = _mm256_setzero_ps();
+                __m256 a2 = _mm256_setzero_ps();
+                __m256 a3 = _mm256_setzero_ps();
+                __m256 a4 = _mm256_setzero_ps();
+
+                for (int off = 0; off < 16; off += 8) {
+                    const int l = l_base + off;
+                    const __m256i ql0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l)));
+                    const __m256i ql3 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l + 32)));
+                    const __m256i qh0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh + l)));
+
+                    const __m256i q1i = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(ql0, mask_lo4), _mm256_slli_epi32(_mm256_and_si256(qh0, mask_lo2), 4)), bias32);
+                    const __m256i q2i = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(ql3, mask_lo4), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh0, 2), mask_lo2), 4)), bias32);
+                    const __m256i q3i = _mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(ql0, 4),       _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh0, 4), mask_lo2), 4)), bias32);
+                    const __m256i q4i = _mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(ql3, 4),       _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh0, 6), mask_lo2), 4)), bias32);
+
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap_h + l + 0),  _mm256_cvtepi32_ps(q1i), a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(ap_h + l + 32), _mm256_cvtepi32_ps(q2i), a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(ap_h + l + 64), _mm256_cvtepi32_ps(q3i), a3);
+                    a4 = _mm256_fmadd_ps(_mm256_loadu_ps(ap_h + l + 96), _mm256_cvtepi32_ps(q4i), a4);
+                }
+
+                bsum += static_cast<float>(sc[is + 0]) * hsum_avx2(a1)
+                      + static_cast<float>(sc[is + 2]) * hsum_avx2(a2)
+                      + static_cast<float>(sc[is + 4]) * hsum_avx2(a3)
+                      + static_cast<float>(sc[is + 6]) * hsum_avx2(a4);
+            }
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+        sum += d * bsum;
+    }
+    _mm256_zeroupper();
+    return sum;
+}
+#endif
+
+} // namespace
+
+extern "C" {
+
 F1uxTensor* f1ux_dequant_q8_0(const void* data, int64_t byte_len, int64_t rows, int64_t cols) {
     if (!data || rows <= 0 || cols <= 0 || (cols % 32) != 0) return nullptr;
     const int64_t row_bytes = (cols / 32) * 34;
@@ -2447,13 +2741,24 @@ F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_
     F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
     if (!out) return nullptr;
     const auto* b_src = static_cast<const uint8_t*>(b_data);
+#if F1UX_ARCH_X86
+    const bool use_avx2 = (get_simd_tier() == kSimdAvx2Fma);
+#else
+    const bool use_avx2 = false;
+#endif
 
-    auto run_range = [&](int64_t n_start, int64_t n_end) {
+    get_ml_pool().parallel_for(out_features, [&](int64_t n_start, int64_t n_end) {
         for (int64_t m = 0; m < M; ++m) {
             const float* a_row = a->data + m * K;
             float* c_row = out->data + m * out_features;
             for (int64_t n = n_start; n < n_end; ++n) {
                 const uint8_t* b_row = b_src + n * row_bytes;
+#if F1UX_ARCH_X86
+                if (use_avx2) {
+                    c_row[n] = q8_0_row_dot_avx2(a_row, b_row, nb);
+                    continue;
+                }
+#endif
                 float sum = 0.0f;
                 for (int64_t b = 0; b < nb; ++b) {
                     const uint8_t* blk = b_row + b * 34;
@@ -2471,24 +2776,7 @@ F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_
                 c_row[n] = sum;
             }
         }
-    };
-
-    const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
-    const int64_t nt = (out_features >= 64 && hw > 1) ? std::min<int64_t>(hw, out_features) : 1;
-    if (nt <= 1) {
-        run_range(0, out_features);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nt - 1));
-        const int64_t chunk = (out_features + nt - 1) / nt;
-        for (int64_t t = 1; t < nt; ++t) {
-            const int64_t s = t * chunk;
-            const int64_t e = std::min<int64_t>(out_features, s + chunk);
-            if (s < e) workers.emplace_back(run_range, s, e);
-        }
-        run_range(0, std::min<int64_t>(out_features, chunk));
-        for (auto& w : workers) w.join();
-    }
+    });
     return out;
 }
 
@@ -2518,13 +2806,24 @@ F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_
     F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
     if (!out) return nullptr;
     const auto* b_src = static_cast<const uint8_t*>(b_data);
+#if F1UX_ARCH_X86
+    const bool use_avx2 = (get_simd_tier() == kSimdAvx2Fma);
+#else
+    const bool use_avx2 = false;
+#endif
 
-    auto run_range = [&](int64_t n_start, int64_t n_end) {
+    get_ml_pool().parallel_for(out_features, [&](int64_t n_start, int64_t n_end) {
         for (int64_t m = 0; m < M; ++m) {
             const float* a_row = a->data + m * K;
             float* c_row = out->data + m * out_features;
             for (int64_t n = n_start; n < n_end; ++n) {
                 const uint8_t* b_row = b_src + n * row_bytes;
+#if F1UX_ARCH_X86
+                if (use_avx2) {
+                    c_row[n] = q4_k_row_dot_avx2(a_row, b_row, nb);
+                    continue;
+                }
+#endif
                 float sum = 0.0f;
                 for (int64_t b = 0; b < nb; ++b) {
                     const uint8_t* blk = b_row + b * 144;
@@ -2563,24 +2862,7 @@ F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_
                 c_row[n] = sum;
             }
         }
-    };
-
-    const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
-    const int64_t nt = (out_features >= 64 && hw > 1) ? std::min<int64_t>(hw, out_features) : 1;
-    if (nt <= 1) {
-        run_range(0, out_features);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nt - 1));
-        const int64_t chunk = (out_features + nt - 1) / nt;
-        for (int64_t t = 1; t < nt; ++t) {
-            const int64_t s = t * chunk;
-            const int64_t e = std::min<int64_t>(out_features, s + chunk);
-            if (s < e) workers.emplace_back(run_range, s, e);
-        }
-        run_range(0, std::min<int64_t>(out_features, chunk));
-        for (auto& w : workers) w.join();
-    }
+    });
     return out;
 }
 
@@ -2659,13 +2941,24 @@ F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_
     F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
     if (!out) return nullptr;
     const auto* b_src = static_cast<const uint8_t*>(b_data);
+#if F1UX_ARCH_X86
+    const bool use_avx2 = (get_simd_tier() == kSimdAvx2Fma);
+#else
+    const bool use_avx2 = false;
+#endif
 
-    auto run_range = [&](int64_t n_start, int64_t n_end) {
+    get_ml_pool().parallel_for(out_features, [&](int64_t n_start, int64_t n_end) {
         for (int64_t m = 0; m < M; ++m) {
             const float* a_row = a->data + m * K;
             float* c_row = out->data + m * out_features;
             for (int64_t n = n_start; n < n_end; ++n) {
                 const uint8_t* b_row = b_src + n * row_bytes;
+#if F1UX_ARCH_X86
+                if (use_avx2) {
+                    c_row[n] = q6_k_row_dot_avx2(a_row, b_row, nb);
+                    continue;
+                }
+#endif
                 float sum = 0.0f;
                 for (int64_t b = 0; b < nb; ++b) {
                     const uint8_t* blk = b_row + b * 210;
@@ -2700,24 +2993,7 @@ F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_
                 c_row[n] = sum;
             }
         }
-    };
-
-    const int64_t hw = static_cast<int64_t>(std::thread::hardware_concurrency());
-    const int64_t nt = (out_features >= 64 && hw > 1) ? std::min<int64_t>(hw, out_features) : 1;
-    if (nt <= 1) {
-        run_range(0, out_features);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(nt - 1));
-        const int64_t chunk = (out_features + nt - 1) / nt;
-        for (int64_t t = 1; t < nt; ++t) {
-            const int64_t s = t * chunk;
-            const int64_t e = std::min<int64_t>(out_features, s + chunk);
-            if (s < e) workers.emplace_back(run_range, s, e);
-        }
-        run_range(0, std::min<int64_t>(out_features, chunk));
-        for (auto& w : workers) w.join();
-    }
+    });
     return out;
 }
 

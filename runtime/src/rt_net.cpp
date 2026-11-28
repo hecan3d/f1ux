@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -129,7 +130,9 @@ void f1ux_net_close(int64_t sock) {
 
 namespace {
 
-bool winhttp_fetch_bytes(const char* url, std::string& out_body) {
+constexpr size_t kHttpGetMaxBytes = 16ULL * 1024ULL * 1024ULL; /* 16 MB cap for in-memory http_get */
+
+bool winhttp_fetch(const char* url, std::string* out_body, FILE* out_file) {
 #if defined(_WIN32)
     using HINTERNET = void*;
     struct URL_COMPONENTSW_MIN {
@@ -151,7 +154,7 @@ bool winhttp_fetch_bytes(const char* url, std::string& out_body) {
     };
 
     HMODULE hMod = LoadLibraryA("winhttp.dll");
-    if (!hMod) return false;
+    if (!hMod) { f1ux_set_last_error("net: cannot load winhttp.dll"); return false; }
 
     auto pOpen    = reinterpret_cast<HINTERNET (WINAPI*)(const wchar_t*, DWORD, const wchar_t*, const wchar_t*, DWORD)>(GetProcAddress(hMod, "WinHttpOpen"));
     auto pCrack   = reinterpret_cast<BOOL (WINAPI*)(const wchar_t*, DWORD, DWORD, URL_COMPONENTSW_MIN*)>(GetProcAddress(hMod, "WinHttpCrackUrl"));
@@ -159,15 +162,17 @@ bool winhttp_fetch_bytes(const char* url, std::string& out_body) {
     auto pReq     = reinterpret_cast<HINTERNET (WINAPI*)(HINTERNET, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t**, DWORD)>(GetProcAddress(hMod, "WinHttpOpenRequest"));
     auto pSend    = reinterpret_cast<BOOL (WINAPI*)(HINTERNET, const wchar_t*, DWORD, void*, DWORD, DWORD, DWORD_PTR)>(GetProcAddress(hMod, "WinHttpSendRequest"));
     auto pRecv    = reinterpret_cast<BOOL (WINAPI*)(HINTERNET, void*)>(GetProcAddress(hMod, "WinHttpReceiveResponse"));
+    auto pQryHdr  = reinterpret_cast<BOOL (WINAPI*)(HINTERNET, DWORD, const wchar_t*, void*, DWORD*, DWORD*)>(GetProcAddress(hMod, "WinHttpQueryHeaders"));
     auto pAvail   = reinterpret_cast<BOOL (WINAPI*)(HINTERNET, DWORD*)>(GetProcAddress(hMod, "WinHttpQueryDataAvailable"));
     auto pRead    = reinterpret_cast<BOOL (WINAPI*)(HINTERNET, void*, DWORD, DWORD*)>(GetProcAddress(hMod, "WinHttpReadData"));
     auto pClose   = reinterpret_cast<BOOL (WINAPI*)(HINTERNET)>(GetProcAddress(hMod, "WinHttpCloseHandle"));
     if (!pOpen || !pCrack || !pConn || !pReq || !pSend || !pRecv || !pAvail || !pRead || !pClose) {
+        f1ux_set_last_error("net: missing winhttp exports");
         return false;
     }
 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, url, -1, nullptr, 0);
-    if (wlen <= 0) return false;
+    if (wlen <= 0) { f1ux_set_last_error("net: invalid UTF-8 URL"); return false; }
     std::wstring wurl(static_cast<size_t>(wlen), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, url, -1, &wurl[0], wlen);
 
@@ -179,36 +184,68 @@ bool winhttp_fetch_bytes(const char* url, std::string& out_body) {
     uc.dwHostNameLength = 255;
     uc.lpszUrlPath      = path;
     uc.dwUrlPathLength  = 2047;
-    if (!pCrack(wurl.c_str(), 0, 0, &uc)) return false;
+    if (!pCrack(wurl.c_str(), 0, 0, &uc)) {
+        f1ux_set_last_error("net: invalid URL");
+        return false;
+    }
 
     const bool is_https = (uc.nScheme == 2); /* INTERNET_SCHEME_HTTPS = 2 */
     const WORD port = uc.nPort ? uc.nPort : (is_https ? 443 : 80);
     if (!path[0]) { path[0] = L'/'; path[1] = L'\0'; }
 
     HINTERNET hSess = pOpen(L"F1ux/1.1", 0, nullptr, nullptr, 0);
-    if (!hSess) return false;
+    if (!hSess) { f1ux_set_last_error("net: WinHttpOpen failed"); return false; }
     HINTERNET hConn = pConn(hSess, host, port, 0);
-    if (!hConn) { pClose(hSess); return false; }
+    if (!hConn) { pClose(hSess); f1ux_set_last_error("net: WinHttpConnect failed"); return false; }
 
     const DWORD flags = is_https ? 0x00800000u : 0u; /* WINHTTP_FLAG_SECURE */
     HINTERNET hReq = pReq(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
-    if (!hReq) { pClose(hConn); pClose(hSess); return false; }
+    if (!hReq) { pClose(hConn); pClose(hSess); f1ux_set_last_error("net: WinHttpOpenRequest failed"); return false; }
 
     bool ok = false;
     if (pSend(hReq, nullptr, 0, nullptr, 0, 0, 0) && pRecv(hReq, nullptr)) {
-        out_body.clear();
+        DWORD status = 200;
+        DWORD st_sz  = sizeof(status);
+        /* WINHTTP_QUERY_STATUS_CODE (19) | WINHTTP_QUERY_FLAG_NUMBER (0x20000000) */
+        if (pQryHdr && pQryHdr(hReq, 19u | 0x20000000u, nullptr, &status, &st_sz, nullptr)) {
+            if (status >= 400) {
+                char msg[64];
+                std::snprintf(msg, sizeof(msg), "net: HTTP status %lu", static_cast<unsigned long>(status));
+                f1ux_set_last_error(msg);
+                pClose(hReq); pClose(hConn); pClose(hSess);
+                return false;
+            }
+        }
+        if (out_body) out_body->clear();
         DWORD avail = 0;
+        std::vector<char> chunk;
+        ok = true;
         while (pAvail(hReq, &avail) && avail > 0) {
-            const size_t prev = out_body.size();
-            out_body.resize(prev + avail);
-            DWORD read_bytes = 0;
-            if (!pRead(hReq, &out_body[prev], avail, &read_bytes)) {
-                out_body.resize(prev);
+            if (out_body && out_body->size() + avail > kHttpGetMaxBytes) {
+                f1ux_set_last_error("net.http_get: response exceeds 16 MB limit (use net.download_file)");
+                ok = false;
                 break;
             }
-            out_body.resize(prev + read_bytes);
+            chunk.resize(avail);
+            DWORD read_bytes = 0;
+            if (!pRead(hReq, chunk.data(), avail, &read_bytes)) {
+                f1ux_set_last_error("net: WinHttpReadData failed");
+                ok = false;
+                break;
+            }
+            if (out_body) {
+                out_body->append(chunk.data(), read_bytes);
+            }
+            if (out_file && read_bytes > 0) {
+                if (std::fwrite(chunk.data(), 1, read_bytes, out_file) != read_bytes) {
+                    f1ux_set_last_error("net.download_file: disk write failed");
+                    ok = false;
+                    break;
+                }
+            }
         }
-        ok = true;
+    } else {
+        f1ux_set_last_error("net: HTTP request failed (network or TLS error)");
     }
 
     pClose(hReq);
@@ -216,20 +253,42 @@ bool winhttp_fetch_bytes(const char* url, std::string& out_body) {
     pClose(hSess);
     return ok;
 #else
-    if (!url || !*url) return false;
+    if (!url || !*url) { f1ux_set_last_error("net: empty URL"); return false; }
     for (const char* p = url; *p; ++p) {
-        if (*p == '"' || *p == '\'' || *p == '\n' || *p == '\r') return false;
+        if (*p == '"' || *p == '\'' || *p == '\n' || *p == '\r') {
+            f1ux_set_last_error("net: unsafe character in URL");
+            return false;
+        }
     }
     std::string cmd = std::string("curl -fsSL \"") + url + "\"";
     FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) return false;
-    out_body.clear();
-    char buf[4096];
+    if (!pipe) { f1ux_set_last_error("net: failed to invoke curl"); return false; }
+    if (out_body) out_body->clear();
+    char buf[8192];
     size_t n = 0;
+    size_t total = 0;
+    bool ok = true;
     while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) {
-        out_body.append(buf, n);
+        total += n;
+        if (out_body) {
+            if (total > kHttpGetMaxBytes) {
+                f1ux_set_last_error("net.http_get: response exceeds 16 MB limit (use net.download_file)");
+                ok = false;
+                break;
+            }
+            out_body->append(buf, n);
+        }
+        if (out_file && std::fwrite(buf, 1, n, out_file) != n) {
+            f1ux_set_last_error("net.download_file: disk write failed");
+            ok = false;
+            break;
+        }
     }
-    return pclose(pipe) == 0;
+    if (pclose(pipe) != 0 && ok) {
+        f1ux_set_last_error("net: curl returned non-zero status");
+        return false;
+    }
+    return ok;
 #endif
 }
 
@@ -238,9 +297,9 @@ bool winhttp_fetch_bytes(const char* url, std::string& out_body) {
 extern "C" {
 
 F1uxStr f1ux_net_http_get(const char* url, F1uxArena* arena) {
-    if (!url || !*url) return {nullptr, 0};
+    if (!url || !*url) { f1ux_set_last_error("net.http_get: empty URL"); return {nullptr, 0}; }
     std::string body;
-    if (!winhttp_fetch_bytes(url, body)) return {nullptr, 0};
+    if (!winhttp_fetch(url, &body, nullptr)) return {nullptr, 0};
     char* buf = arena
         ? static_cast<char*>(f1ux_arena_alloc_aligned(arena, body.size() + 1, 16))
         : static_cast<char*>(std::malloc(body.size() + 1));
@@ -251,14 +310,21 @@ F1uxStr f1ux_net_http_get(const char* url, F1uxArena* arena) {
 }
 
 bool f1ux_net_download_file(const char* url, const char* dest_path) {
-    if (!url || !*url || !dest_path || !*dest_path) return false;
-    std::string body;
-    if (!winhttp_fetch_bytes(url, body)) return false;
+    if (!url || !*url || !dest_path || !*dest_path) {
+        f1ux_set_last_error("net.download_file: empty URL or dest_path");
+        return false;
+    }
     FILE* f = std::fopen(dest_path, "wb");
-    if (!f) return false;
-    const size_t wr = body.empty() ? 0 : std::fwrite(body.data(), 1, body.size(), f);
+    if (!f) {
+        f1ux_set_last_error("net.download_file: cannot open destination file");
+        return false;
+    }
+    const bool ok = winhttp_fetch(url, nullptr, f);
     std::fclose(f);
-    return wr == body.size();
+    if (!ok) {
+        std::remove(dest_path);
+    }
+    return ok;
 }
 
 } // extern "C"

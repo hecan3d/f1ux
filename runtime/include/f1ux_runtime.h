@@ -542,8 +542,12 @@ F1UX_API void      f1ux_os_exit(int32_t code);
 F1UX_API bool      f1ux_io_mkdir(const char* path);
 F1UX_API bool      f1ux_io_is_dir(const char* path);
 F1UX_API bool      f1ux_io_remove(const char* path);
+F1UX_API bool      f1ux_io_remove_tree(const char* path);
 F1UX_API bool      f1ux_io_copy_file(const char* src, const char* dst);
 F1UX_API F1uxSlice f1ux_io_list_dir(const char* path, F1uxArena* arena);
+F1UX_API F1uxStr   f1ux_io_sha256(const char* path, F1uxArena* arena);
+F1UX_API F1uxStr   f1ux_last_error(void);
+F1UX_API void      f1ux_set_last_error(const char* msg);
 
 F1UX_API F1uxStr   f1ux_net_http_get(const char* url, F1uxArena* arena);
 F1UX_API bool      f1ux_net_download_file(const char* url, const char* dest_path);

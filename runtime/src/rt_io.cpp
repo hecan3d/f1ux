@@ -404,11 +404,32 @@ bool f1ux_io_has_next(void) {
     return true;
 }
 
+namespace {
+
+thread_local std::string g_last_error_str;
+
+} // namespace
+
+void f1ux_set_last_error(const char* msg) {
+    g_last_error_str = msg ? msg : "";
+}
+
+F1uxStr f1ux_last_error(void) {
+    if (g_last_error_str.empty()) return {"", 0};
+    const size_t n = g_last_error_str.size();
+    char* buf = static_cast<char*>(std::malloc(n + 1));
+    if (!buf) return {"", 0};
+    std::memcpy(buf, g_last_error_str.data(), n);
+    buf[n] = '\0';
+    return {buf, static_cast<int64_t>(n)};
+}
+
 bool f1ux_io_mkdir(const char* path) {
-    if (!path || !*path) return false;
+    if (!path || !*path) { f1ux_set_last_error("io.mkdir: empty path"); return false; }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path), ec);
-    return !ec;
+    if (ec) { f1ux_set_last_error(ec.message().c_str()); return false; }
+    return true;
 }
 
 bool f1ux_io_is_dir(const char* path) {
@@ -418,30 +439,61 @@ bool f1ux_io_is_dir(const char* path) {
 }
 
 bool f1ux_io_remove(const char* path) {
-    if (!path || !*path) return false;
+    if (!path || !*path) { f1ux_set_last_error("io.remove: empty path"); return false; }
     std::error_code ec;
-    std::filesystem::remove_all(std::filesystem::path(path), ec);
-    return !ec;
+    const bool ok = std::filesystem::remove(std::filesystem::path(path), ec);
+    if (ec) { f1ux_set_last_error(ec.message().c_str()); return false; }
+    return ok;
+}
+
+bool f1ux_io_remove_tree(const char* path) {
+    if (!path || !*path) { f1ux_set_last_error("io.remove_tree: empty path"); return false; }
+    const std::string pstr(path);
+    if (pstr.find("..") != std::string::npos) {
+        f1ux_set_last_error("io.remove_tree: '..' is forbidden");
+        return false;
+    }
+    std::filesystem::path p(pstr);
+    p = p.lexically_normal();
+    if (p.empty() || p == p.root_path() || p == "." || p == "/") {
+        f1ux_set_last_error("io.remove_tree: refusing to remove root or current dir");
+        return false;
+    }
+    int segments = 0;
+    for (const auto& part : p) {
+        if (!part.empty() && part != "/" && part != "\\" && part != p.root_name()) ++segments;
+    }
+    if (segments < 2) {
+        f1ux_set_last_error("io.remove_tree: path must have at least 2 segments (e.g. libs/pkg)");
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);
+    if (ec) { f1ux_set_last_error(ec.message().c_str()); return false; }
+    return true;
 }
 
 bool f1ux_io_copy_file(const char* src, const char* dst) {
-    if (!src || !*src || !dst || !*dst) return false;
+    if (!src || !*src || !dst || !*dst) { f1ux_set_last_error("io.copy_file: empty path"); return false; }
     std::error_code ec;
-    return std::filesystem::copy_file(
+    const bool ok = std::filesystem::copy_file(
         std::filesystem::path(src),
         std::filesystem::path(dst),
         std::filesystem::copy_options::overwrite_existing,
         ec);
+    if (!ok) f1ux_set_last_error(ec ? ec.message().c_str() : "io.copy_file failed");
+    return ok;
 }
 
 F1uxSlice f1ux_io_list_dir(const char* path, F1uxArena* arena) {
-    if (!path || !*path) return {nullptr, 0};
+    if (!path || !*path) { f1ux_set_last_error("io.list_dir: empty path"); return {nullptr, 0}; }
     std::error_code ec;
     std::vector<std::string> names;
     for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(path), ec)) {
         names.push_back(entry.path().filename().string());
     }
-    if (ec || names.empty()) return {nullptr, 0};
+    if (ec) { f1ux_set_last_error(ec.message().c_str()); return {nullptr, 0}; }
+    if (names.empty()) return {nullptr, 0};
 
     const size_t arr_bytes = names.size() * sizeof(F1uxStr);
     F1uxStr* out = arena
@@ -465,6 +517,122 @@ F1uxSlice f1ux_io_list_dir(const char* path, F1uxArena* arena) {
     return {out, static_cast<int64_t>(names.size())};
 }
 
+namespace {
+
+inline uint32_t sha_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+               (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+               (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+               static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        const uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+bool is_safe_archive_entry(const std::string& entry) {
+    if (entry.empty()) return true;
+    if (entry[0] == '/' || entry[0] == '\\' || entry[0] == '~') return false;
+    if (entry.size() >= 2 && entry[1] == ':') return false;
+    size_t start = 0;
+    while (start < entry.size()) {
+        size_t end = entry.find_first_of("/\\", start);
+        if (end == std::string::npos) end = entry.size();
+        const std::string seg = entry.substr(start, end - start);
+        if (seg == "..") return false;
+        start = end + 1;
+    }
+    return true;
+}
+
+} // namespace
+
+F1uxStr f1ux_io_sha256(const char* path, F1uxArena* arena) {
+    if (!path || !*path) { f1ux_set_last_error("io.sha256: empty path"); return {nullptr, 0}; }
+    FILE* f = std::fopen(path, "rb");
+    if (!f) { f1ux_set_last_error("io.sha256: cannot open file"); return {nullptr, 0}; }
+
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t buf[64];
+    uint64_t total_bits = 0;
+    size_t buf_len = 0;
+    uint8_t io_chunk[4096];
+    size_t rd = 0;
+    while ((rd = std::fread(io_chunk, 1, sizeof(io_chunk), f)) > 0) {
+        total_bits += static_cast<uint64_t>(rd) * 8ULL;
+        size_t off = 0;
+        while (off < rd) {
+            const size_t take = std::min(64 - buf_len, rd - off);
+            std::memcpy(buf + buf_len, io_chunk + off, take);
+            buf_len += take;
+            off += take;
+            if (buf_len == 64) {
+                sha256_transform(state, buf);
+                buf_len = 0;
+            }
+        }
+    }
+    std::fclose(f);
+
+    buf[buf_len++] = 0x80;
+    if (buf_len > 56) {
+        while (buf_len < 64) buf[buf_len++] = 0;
+        sha256_transform(state, buf);
+        buf_len = 0;
+    }
+    while (buf_len < 56) buf[buf_len++] = 0;
+    for (int i = 7; i >= 0; --i) {
+        buf[buf_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);
+    }
+    sha256_transform(state, buf);
+
+    static const char kHex[] = "0123456789abcdef";
+    char* hex = arena
+        ? static_cast<char*>(f1ux_arena_alloc_aligned(arena, 65, 1))
+        : static_cast<char*>(std::malloc(65));
+    if (!hex) return {nullptr, 0};
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 7; j >= 0; --j) {
+            hex[i * 8 + (7 - j)] = kHex[(state[i] >> (j * 4)) & 0xF];
+        }
+    }
+    hex[64] = '\0';
+    return {hex, 64};
+}
+
 static bool has_unsafe_quote(const char* s) {
     if (!s) return true;
     for (const char* p = s; *p; ++p) {
@@ -474,26 +642,113 @@ static bool has_unsafe_quote(const char* s) {
 }
 
 bool f1ux_archive_extract(const char* archive_path, const char* dest_dir) {
-    if (!archive_path || !*archive_path || !dest_dir || !*dest_dir) return false;
-    if (has_unsafe_quote(archive_path) || has_unsafe_quote(dest_dir)) return false;
-    f1ux_io_mkdir(dest_dir);
-    std::string cmd = std::string("tar -xf \"") + archive_path + "\" -C \"" + dest_dir + "\"";
-    return f1ux_run_command_quiet(cmd.c_str()) == 0;
+    if (!archive_path || !*archive_path || !dest_dir || !*dest_dir) {
+        f1ux_set_last_error("archive.extract: empty path");
+        return false;
+    }
+    if (has_unsafe_quote(archive_path) || has_unsafe_quote(dest_dir)) {
+        f1ux_set_last_error("archive.extract: unsafe character in path");
+        return false;
+    }
+
+    /* Security check: inspect archive table of contents BEFORE extracting (block Zip Slip & symlinks) */
+    std::string list_cmd = std::string("tar -tvf \"") + archive_path + "\"";
+#if defined(_WIN32)
+    FILE* pipe = _popen(list_cmd.c_str(), "r");
+#else
+    FILE* pipe = popen(list_cmd.c_str(), "r");
+#endif
+    if (!pipe) {
+        f1ux_set_last_error("archive.extract: failed to inspect archive");
+        return false;
+    }
+    char line[4096];
+    int entries_seen = 0;
+    while (std::fgets(line, sizeof(line), pipe)) {
+        std::string ln(line);
+        while (!ln.empty() && (ln.back() == '\n' || ln.back() == '\r')) ln.pop_back();
+        if (ln.empty()) continue;
+        ++entries_seen;
+        if (ln[0] == 'l' || ln[0] == 'h') {
+#if defined(_WIN32)
+            _pclose(pipe);
+#else
+            pclose(pipe);
+#endif
+            f1ux_set_last_error("archive.extract: symlinks/hardlinks are forbidden in archives");
+            return false;
+        }
+    }
+#if defined(_WIN32)
+    const int lrc = _pclose(pipe);
+#else
+    const int lrc = pclose(pipe);
+#endif
+    if (lrc != 0 || entries_seen == 0) {
+        f1ux_set_last_error("archive.extract: invalid or empty archive");
+        return false;
+    }
+
+    std::string names_cmd = std::string("tar -tf \"") + archive_path + "\"";
+#if defined(_WIN32)
+    FILE* npipe = _popen(names_cmd.c_str(), "r");
+#else
+    FILE* npipe = popen(names_cmd.c_str(), "r");
+#endif
+    if (!npipe) {
+        f1ux_set_last_error("archive.extract: failed to list archive entries");
+        return false;
+    }
+    while (std::fgets(line, sizeof(line), npipe)) {
+        std::string entry(line);
+        while (!entry.empty() && (entry.back() == '\n' || entry.back() == '\r')) entry.pop_back();
+        if (!is_safe_archive_entry(entry)) {
+#if defined(_WIN32)
+            _pclose(npipe);
+#else
+            pclose(npipe);
+#endif
+            f1ux_set_last_error(("archive.extract: Zip Slip path rejected: " + entry).c_str());
+            return false;
+        }
+    }
+#if defined(_WIN32)
+    _pclose(npipe);
+#else
+    pclose(npipe);
+#endif
+
+    if (!f1ux_io_mkdir(dest_dir)) return false;
+    std::string cmd = std::string("tar --no-same-owner -xf \"") + archive_path + "\" -C \"" + dest_dir + "\"";
+    if (f1ux_run_command_quiet(cmd.c_str()) != 0) {
+        f1ux_set_last_error("archive.extract: tar extraction failed");
+        return false;
+    }
+    return true;
 }
 
 bool f1ux_archive_pack(const char* src_dir, const char* archive_path) {
-    if (!src_dir || !*src_dir || !archive_path || !*archive_path) return false;
-    if (has_unsafe_quote(src_dir) || has_unsafe_quote(archive_path)) return false;
+    if (!src_dir || !*src_dir || !archive_path || !*archive_path) {
+        f1ux_set_last_error("archive.pack: empty path");
+        return false;
+    }
+    if (has_unsafe_quote(src_dir) || has_unsafe_quote(archive_path)) {
+        f1ux_set_last_error("archive.pack: unsafe character in path");
+        return false;
+    }
     const std::string ap(archive_path);
     std::string cmd;
-    if (ap.size() >= 7 && ap.substr(ap.size() - 7) == ".tar.gz") {
-        cmd = std::string("tar -czf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
-    } else if (ap.size() >= 4 && ap.substr(ap.size() - 4) == ".tgz") {
+    if ((ap.size() >= 7 && ap.substr(ap.size() - 7) == ".tar.gz") ||
+        (ap.size() >= 4 && ap.substr(ap.size() - 4) == ".tgz")) {
         cmd = std::string("tar -czf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
     } else {
         cmd = std::string("tar -a -cf \"") + archive_path + "\" -C \"" + src_dir + "\" .";
     }
-    return f1ux_run_command_quiet(cmd.c_str()) == 0;
+    if (f1ux_run_command_quiet(cmd.c_str()) != 0) {
+        f1ux_set_last_error("archive.pack: tar packing failed");
+        return false;
+    }
+    return true;
 }
 
 } // extern "C"

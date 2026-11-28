@@ -2621,6 +2621,13 @@ private:
         add("f1ux_read_entire_file",   {ptr, ptr},        st);
         add("f1ux_write_entire_file",  {ptr, ptr, i64},   bl);
         add("f1ux_file_exists",        {ptr},             bl);
+        add("f1ux_io_input",           {ptr},             st);
+        add("f1ux_io_input_word",      {ptr},             st);
+        add("f1ux_io_input_i32",       {ptr},             i32);
+        add("f1ux_io_input_i64",       {ptr},             i64);
+        add("f1ux_io_input_f32",       {ptr},             f32);
+        add("f1ux_io_input_f64",       {ptr},             f64);
+        add("f1ux_io_has_next",        {},                bl);
         add("f1ux_net_tcp_connect",    {ptr, i32},        i64);
         add("f1ux_net_tcp_listen",     {i32},             i64);
         add("f1ux_net_tcp_accept",     {i64},             i64);
@@ -2843,6 +2850,11 @@ private:
                     }
                     if (ns == "io") {
                         if (e.op == "read_file") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
+                        else if (e.op == "input" || e.op == "input_word") e.inferred_type = F1uxType::make(TypeKind::Str);
+                        else if (e.op == "input_i32") e.inferred_type = F1uxType::make(TypeKind::I32);
+                        else if (e.op == "input_i64") e.inferred_type = F1uxType::make(TypeKind::I64);
+                        else if (e.op == "input_f32") e.inferred_type = F1uxType::make(TypeKind::F32);
+                        else if (e.op == "input_f64") e.inferred_type = F1uxType::make(TypeKind::F64);
                         else e.inferred_type = F1uxType::make(TypeKind::Bool);
                         return e.inferred_type;
                     }
@@ -4710,6 +4722,35 @@ private:
                 if (e.op == "file_exists") {
                     e.str_val = "f1ux_file_exists";
                     return emit_call(e, agg_dest_off, err);
+                }
+                if (e.op == "has_next" && e.args.empty()) {
+                    emit_abi_call("f1ux_io_has_next", {}, false, F1uxType::make(TypeKind::Bool), 0);
+                    return true;
+                }
+                if ((e.op == "input" || e.op == "input_word" || e.op == "input_i32" ||
+                     e.op == "input_i64" || e.op == "input_f32" || e.op == "input_f64") &&
+                    e.args.size() <= 1) {
+                    const int64_t sp = alloc_stack(8, 8);
+                    if (e.args.empty()) {
+                        body_os_ << "    mov qword ptr [rbp - " << sp << "], 0\n";
+                    } else {
+                        if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sp, err)) return false;
+                    }
+                    const std::string cname = "f1ux_io_" + e.op;
+                    if (e.op == "input" || e.op == "input_word") {
+                        const F1uxType str_t = F1uxType::make(TypeKind::Str);
+                        const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                        emit_abi_call(cname, {{ptr_t, sp}}, false, str_t, dst);
+                    } else if (e.op == "input_i32") {
+                        emit_abi_call(cname, {{ptr_t, sp}}, false, F1uxType::make(TypeKind::I32), 0);
+                    } else if (e.op == "input_i64") {
+                        emit_abi_call(cname, {{ptr_t, sp}}, false, F1uxType::make(TypeKind::I64), 0);
+                    } else if (e.op == "input_f32") {
+                        emit_abi_call(cname, {{ptr_t, sp}}, false, F1uxType::make(TypeKind::F32), 0);
+                    } else {
+                        emit_abi_call(cname, {{ptr_t, sp}}, false, F1uxType::make(TypeKind::F64), 0);
+                    }
+                    return true;
                 }
                 if (e.op == "write_file" && e.args.size() == 2) {
                     const F1uxType sl_t = F1uxType::make_slice(F1uxType::make(TypeKind::U8));

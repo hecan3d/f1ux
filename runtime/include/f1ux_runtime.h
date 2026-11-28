@@ -443,6 +443,15 @@ F1UX_API F1uxStr   f1ux_read_entire_file(const char* path, F1uxArena* arena);
 F1UX_API bool      f1ux_write_entire_file(const char* path, const void* data, int64_t size_bytes);
 F1UX_API void      f1ux_free_file_str(F1uxStr s);
 
+/* Терминальный ввод (Python-style input + C++ cin-style token readers) */
+F1UX_API F1uxStr   f1ux_io_input(const char* prompt);
+F1UX_API F1uxStr   f1ux_io_input_word(const char* prompt);
+F1UX_API int32_t   f1ux_io_input_i32(const char* prompt);
+F1UX_API int64_t   f1ux_io_input_i64(const char* prompt);
+F1UX_API float     f1ux_io_input_f32(const char* prompt);
+F1UX_API double    f1ux_io_input_f64(const char* prompt);
+F1UX_API bool      f1ux_io_has_next(void);
+
 /* ============================================================================
  * 6. rt_thread, rt_net, rt_strings, rt_os (v1.1 Stdlib)
  * ============================================================================ */

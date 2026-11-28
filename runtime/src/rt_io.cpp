@@ -301,4 +301,106 @@ void f1ux_free_file_str(F1uxStr s) {
     }
 }
 
+namespace {
+
+void print_prompt_if_any(const char* prompt) {
+    if (prompt && *prompt) {
+        std::fputs(prompt, stdout);
+        std::fflush(stdout);
+    }
+}
+
+F1uxStr make_heap_str(const std::string& s) {
+    char* buf = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!buf) {
+        return {nullptr, 0};
+    }
+    if (!s.empty()) {
+        std::memcpy(buf, s.data(), s.size());
+    }
+    buf[s.size()] = '\0';
+    return {buf, static_cast<int64_t>(s.size())};
+}
+
+bool read_next_token(std::string& out) {
+    out.clear();
+    int ch = std::fgetc(stdin);
+    while (ch != EOF && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f')) {
+        ch = std::fgetc(stdin);
+    }
+    if (ch == EOF) {
+        return false;
+    }
+    while (ch != EOF && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\v' && ch != '\f') {
+        out.push_back(static_cast<char>(ch));
+        ch = std::fgetc(stdin);
+    }
+    if (ch != EOF) {
+        std::ungetc(ch, stdin);
+    }
+    return !out.empty();
+}
+
+} // namespace
+
+F1uxStr f1ux_io_input(const char* prompt) {
+    print_prompt_if_any(prompt);
+    std::string line;
+    int ch = std::fgetc(stdin);
+    while (ch != EOF && ch != '\n') {
+        if (ch != '\r') {
+            line.push_back(static_cast<char>(ch));
+        }
+        ch = std::fgetc(stdin);
+    }
+    return make_heap_str(line);
+}
+
+F1uxStr f1ux_io_input_word(const char* prompt) {
+    print_prompt_if_any(prompt);
+    std::string tok;
+    read_next_token(tok);
+    return make_heap_str(tok);
+}
+
+int32_t f1ux_io_input_i32(const char* prompt) {
+    print_prompt_if_any(prompt);
+    std::string tok;
+    if (!read_next_token(tok)) return 0;
+    return static_cast<int32_t>(std::strtol(tok.c_str(), nullptr, 10));
+}
+
+int64_t f1ux_io_input_i64(const char* prompt) {
+    print_prompt_if_any(prompt);
+    std::string tok;
+    if (!read_next_token(tok)) return 0;
+    return static_cast<int64_t>(std::strtoll(tok.c_str(), nullptr, 10));
+}
+
+float f1ux_io_input_f32(const char* prompt) {
+    print_prompt_if_any(prompt);
+    std::string tok;
+    if (!read_next_token(tok)) return 0.0f;
+    return std::strtof(tok.c_str(), nullptr);
+}
+
+double f1ux_io_input_f64(const char* prompt) {
+    print_prompt_if_any(prompt);
+    std::string tok;
+    if (!read_next_token(tok)) return 0.0;
+    return std::strtod(tok.c_str(), nullptr);
+}
+
+bool f1ux_io_has_next(void) {
+    int ch = std::fgetc(stdin);
+    while (ch != EOF && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f')) {
+        ch = std::fgetc(stdin);
+    }
+    if (ch == EOF) {
+        return false;
+    }
+    std::ungetc(ch, stdin);
+    return true;
+}
+
 } // extern "C"

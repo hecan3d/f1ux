@@ -194,7 +194,11 @@ bool winhttp_fetch(const char* url, std::string* out_body, FILE* out_file) {
     }
 
     const bool is_https = (uc.nScheme == 2); /* INTERNET_SCHEME_HTTPS = 2 */
-    const WORD port = uc.nPort ? uc.nPort : (is_https ? 443 : 80);
+    if (!is_https) {
+        f1ux_set_last_error("net: only https:// URLs are allowed");
+        return false;
+    }
+    const WORD port = uc.nPort ? uc.nPort : 443;
     if (!path[0]) { path[0] = L'/'; path[1] = L'\0'; }
 
     HINTERNET hSess = pOpen(L"F1ux/1.1", 0, nullptr, nullptr, 0);
@@ -202,9 +206,14 @@ bool winhttp_fetch(const char* url, std::string* out_body, FILE* out_file) {
     HINTERNET hConn = pConn(hSess, host, port, 0);
     if (!hConn) { pClose(hSess); f1ux_set_last_error("net: WinHttpConnect failed"); return false; }
 
-    const DWORD flags = is_https ? 0x00800000u : 0u; /* WINHTTP_FLAG_SECURE */
+    const DWORD flags = 0x00800000u; /* WINHTTP_FLAG_SECURE */
     HINTERNET hReq = pReq(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
     if (!hReq) { pClose(hConn); pClose(hSess); f1ux_set_last_error("net: WinHttpOpenRequest failed"); return false; }
+    auto pSetOpt = reinterpret_cast<BOOL (WINAPI*)(HINTERNET, DWORD, LPVOID, DWORD)>(GetProcAddress(hMod, "WinHttpSetOption"));
+    if (pSetOpt) {
+        DWORD redir_policy = 1u; /* WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP */
+        pSetOpt(hReq, 88u /* WINHTTP_OPTION_REDIRECT_POLICY */, &redir_policy, sizeof(redir_policy));
+    }
 
     bool ok = false;
     if (pSend(hReq, nullptr, 0, nullptr, 0, 0, 0) && pRecv(hReq, nullptr)) {
@@ -280,7 +289,8 @@ bool winhttp_fetch(const char* url, std::string* out_body, FILE* out_file) {
         const char* max_sz = out_body ? "16777216" : "268435456";
         const char* argv[] = {
             "curl", "-fsSL",
-            "--proto", "=https,http",
+            "--proto", "=https",
+            "--proto-redir", "=https",
             "--max-redirs", "5",
             "--max-filesize", max_sz,
             "--", url,

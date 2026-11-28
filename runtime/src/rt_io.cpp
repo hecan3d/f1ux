@@ -644,9 +644,17 @@ int run_process_argv(const std::vector<std::string>& args, std::string* out_stdo
         r.push_back('"');
         return r;
     };
-    std::string cmdline;
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) cmdline.push_back(' ');
+    std::string exe_name = args[0];
+    if (exe_name == "tar" || exe_name == "tar.exe") {
+        char sys_dir[MAX_PATH] = {};
+        const UINT n = GetSystemDirectoryA(sys_dir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            exe_name = std::string(sys_dir) + "\\tar.exe";
+        }
+    }
+    std::string cmdline = quote_win32(exe_name);
+    for (size_t i = 1; i < args.size(); ++i) {
+        cmdline.push_back(' ');
         cmdline += quote_win32(args[i]);
     }
 
@@ -672,7 +680,7 @@ int run_process_argv(const std::vector<std::string>& args, std::string* out_stdo
     std::vector<char> mut(cmdline.begin(), cmdline.end());
     mut.push_back('\0');
 
-    const BOOL ok = CreateProcessA(nullptr, mut.data(), nullptr, nullptr,
+    const BOOL ok = CreateProcessA(exe_name.c_str(), mut.data(), nullptr, nullptr,
                                    out_stdout ? TRUE : FALSE, CREATE_NO_WINDOW,
                                    nullptr, nullptr, &si, &pi);
     if (hWrite) CloseHandle(hWrite);
@@ -914,7 +922,7 @@ bool f1ux_archive_extract(const char* archive_path, const char* dest_dir) {
     }
 
     if (!f1ux_io_mkdir(dest_dir)) return false;
-    if (run_process_argv({"tar", "--no-same-owner", "-xf", archive_path, "-C", dest_dir}, nullptr, &not_found) != 0) {
+    if (run_process_argv({"tar", "--no-same-owner", "--no-same-permissions", "-xf", archive_path, "-C", dest_dir}, nullptr, &not_found) != 0) {
         f1ux_set_last_error(not_found ? "archive.extract: tar not found in PATH" : "archive.extract: tar extraction failed");
         return false;
     }

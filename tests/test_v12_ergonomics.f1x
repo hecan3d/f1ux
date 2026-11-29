@@ -1,0 +1,40 @@
+# EXPECT_OUT: vec: 4 3 25
+# EXPECT_OUT: list: 10 77 2 30
+# EXPECT_OUT: json: true f1ux 2 true 2 safe
+
+import mem
+import json
+
+struct Vec2D:
+    x: f64
+    y: f64
+
+    fn add(self, dx: f64, dy: f64):
+        self.x = self.x + dx
+        self.y = self.y + dy
+
+    fn norm2(self: ptr[Vec2D]) -> f64:
+        return self.x * self.x + self.y * self.y
+
+fn main() -> i32:
+    let mut v: Vec2D = Vec2D(3.0, 4.0)
+    v.add(1.0, -1.0)
+    let pv: ptr[Vec2D] = &v
+    print("vec:", pv.x, pv.y, pv.norm2())
+
+    let a = mem.arena_create(65536)
+    defer a.destroy()
+
+    let xs: list[i64] = a.list[i64](2)
+    xs.push(10)
+    xs.push(20)
+    xs.push(30)
+    xs[1] = 77
+    let last: i64 = xs.pop()
+    print("list:", xs[0], xs[1], xs.len, last)
+
+    let raw: str = "{\"pkg\":\"f1ux\",\"ver\":2,\"ok\":true,\"tags\":[\"fast\",\"safe\"]}"
+    let doc = json.parse(raw, a)
+    let tags = json.get(doc, "tags")
+    print("json:", json.is_valid(doc), json.get_str(doc, "pkg"), json.get_i64(doc, "ver"), json.get_bool(doc, "ok"), json.len(tags), json.as_str(json.elem(tags, 1)))
+    return 0

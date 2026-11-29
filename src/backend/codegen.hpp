@@ -34,6 +34,7 @@ enum class TypeKind {
     Struct,
     Array,
     Slice,
+    List,
     Enum
 };
 
@@ -52,6 +53,7 @@ struct F1uxType {
     static F1uxType make_tensor(std::vector<int64_t> dims);
     static F1uxType make_array(const F1uxType& elem, int64_t len);
     static F1uxType make_slice(const F1uxType& elem);
+    static F1uxType make_list(const F1uxType& elem);
 
     bool    is_float() const;
     bool    is_integer() const;

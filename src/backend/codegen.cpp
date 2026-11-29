@@ -51,6 +51,13 @@ F1uxType F1uxType::make_slice(const F1uxType& elem) {
     return t;
 }
 
+F1uxType F1uxType::make_list(const F1uxType& elem) {
+    F1uxType t;
+    t.kind      = TypeKind::List;
+    t.elem_type = std::make_shared<F1uxType>(elem);
+    return t;
+}
+
 bool F1uxType::is_float() const {
     return kind == TypeKind::F32 || kind == TypeKind::F64;
 }
@@ -92,6 +99,7 @@ int64_t F1uxType::size_bytes() const {
         case TypeKind::U64:
         case TypeKind::F64:
         case TypeKind::Ptr:
+        case TypeKind::List:
         case TypeKind::Tensor: return 8;
         case TypeKind::Vec2:   return 8;
         case TypeKind::Vec3:   return 12;
@@ -125,6 +133,7 @@ int64_t F1uxType::align_bytes() const {
         case TypeKind::U64:
         case TypeKind::F64:
         case TypeKind::Ptr:
+        case TypeKind::List:
         case TypeKind::Str:
         case TypeKind::Slice:
         case TypeKind::Tensor: return 8;
@@ -169,6 +178,8 @@ std::string F1uxType::to_string() const {
                    std::to_string(array_len) + "]";
         case TypeKind::Slice:
             return "slice[" + (elem_type ? elem_type->to_string() : "i64") + "]";
+        case TypeKind::List:
+            return "list[" + (elem_type ? elem_type->to_string() : "i64") + "]";
     }
     return "unknown";
 }
@@ -507,10 +518,16 @@ bool lex_source(const std::string& src,
             case '^': out_tokens.push_back({TokKind::Caret,   "^", 0, 0.0, false, {}, ln}); break;
             case '~': out_tokens.push_back({TokKind::Tilde,   "~", 0, 0.0, false, {}, ln}); break;
             case '!': out_tokens.push_back({TokKind::Bang,    "!", 0, 0.0, false, {}, ln}); break;
-            default:
-                out_error = fmt_lex_err(ln, out_tokens.cur_col,
-                                        "Unexpected character '" + std::string(1, c) + "'");
+            default: {
+                std::string msg = "Unexpected character '" + std::string(1, c) + "'";
+                if (c == '{' || c == '}') {
+                    msg += "\nHint: F1ux uses Python-style indentation with ':' instead of '{ }', and TypeName(...) for struct literals.";
+                } else if (c == ';') {
+                    msg += "\nHint: F1ux does not use semicolons; statements end with a newline.";
+                }
+                out_error = fmt_lex_err(ln, out_tokens.cur_col, msg);
                 return false;
+            }
         }
         ++i;
     }
@@ -674,6 +691,7 @@ private:
     std::vector<std::string>         include_dirs_;
     std::unordered_set<std::string>& visited_files_;
     ModuleAST*                       cur_mod_ = nullptr;
+    std::string                      cur_struct_name_;
 
     const Token& peek(size_t offset = 0) const {
         const size_t idx = std::min(pos_ + offset, tokens_.size() - 1);
@@ -722,7 +740,8 @@ private:
                 return true;
             }
             if (name == "gfx" || name == "mem" || name == "thread" || name == "io" ||
-                name == "ml" || name == "net" || name == "input" || name == "strings" || name == "os") {
+                name == "ml" || name == "net" || name == "input" || name == "strings" ||
+                name == "os" || name == "json") {
                 out = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
                 return true;
             }
@@ -782,6 +801,21 @@ private:
             return true;
         }
 
+        if (name == "list") {
+            if (!match(TokKind::LBracket)) {
+                err = error_at("Expected '[' after 'list'");
+                return false;
+            }
+            F1uxType elem;
+            if (!parse_type(elem, err)) return false;
+            if (!match(TokKind::RBracket)) {
+                err = error_at("Expected ']' in list[T]");
+                return false;
+            }
+            out = F1uxType::make_list(elem);
+            return true;
+        }
+
         if (cur_mod_) {
             for (const auto& ed : cur_mod_->enums) {
                 if (ed.name == name) {
@@ -801,6 +835,13 @@ private:
                     return true;
                 }
             }
+        }
+        if (!cur_struct_name_.empty() && name == cur_struct_name_) {
+            out.kind         = TypeKind::Struct;
+            out.struct_name  = cur_struct_name_;
+            out.struct_size  = 8;
+            out.struct_align = 8;
+            return true;
         }
 
         if (name == "ptr") {
@@ -913,23 +954,52 @@ private:
         }
         int64_t off = 0;
         int64_t max_align = (explicit_align > 0) ? explicit_align : 1;
+        const std::string prev_struct = cur_struct_name_;
+        cur_struct_name_ = sd.name;
+        std::vector<size_t> method_indices;
         while (!check(TokKind::Dedent) && !at_end()) {
             skip_newlines();
             if (check(TokKind::Dedent) || at_end()) break;
+            if (check(TokKind::KwFn) || check(TokKind::KwInline)) {
+                const bool is_inline = match(TokKind::KwInline);
+                if (!match(TokKind::KwFn)) {
+                    cur_struct_name_ = prev_struct;
+                    err = error_at("Expected 'fn' after 'inline' in struct");
+                    return false;
+                }
+                FnDecl fn;
+                fn.is_inline = is_inline;
+                if (!parse_fn_decl(fn, false, "", err)) {
+                    cur_struct_name_ = prev_struct;
+                    return false;
+                }
+                fn.name = sd.name + "_" + fn.name;
+                method_indices.push_back(mod.functions.size());
+                mod.functions.push_back(std::move(fn));
+                continue;
+            }
             if (!check(TokKind::Ident)) {
-                err = error_at("Expected field name in struct");
+                cur_struct_name_ = prev_struct;
+                err = error_at("Expected field name or 'fn' in struct");
                 return false;
             }
             StructField f;
             f.name = advance().text;
             if (!match(TokKind::Colon)) {
+                cur_struct_name_ = prev_struct;
                 err = error_at("Expected ':' after struct field name");
                 return false;
             }
-            if (!parse_type(f.type, err)) return false;
+            if (!parse_type(f.type, err)) {
+                cur_struct_name_ = prev_struct;
+                return false;
+            }
             if (match(TokKind::Assign)) {
                 f.default_val = parse_expr(err);
-                if (!f.default_val) return false;
+                if (!f.default_val) {
+                    cur_struct_name_ = prev_struct;
+                    return false;
+                }
             }
             consume_line_end();
             const int64_t fa = is_packed ? 1 : std::max<int64_t>(1, f.type.align_bytes());
@@ -939,10 +1009,25 @@ private:
             off += f.type.size_bytes();
             sd.fields.push_back(std::move(f));
         }
+        cur_struct_name_ = prev_struct;
         match(TokKind::Dedent);
         sd.align_bytes = is_packed ? 1 : std::max<int64_t>(8, max_align);
         sd.size_bytes  = is_packed ? std::max<int64_t>(1, off)
                                    : std::max<int64_t>(8, (off + max_align - 1) / max_align * max_align);
+        auto fix_self_type = [&](F1uxType& t) {
+            if (t.kind == TypeKind::Struct && t.struct_name == sd.name) {
+                t.struct_size  = sd.size_bytes;
+                t.struct_align = sd.align_bytes;
+            } else if (t.kind == TypeKind::Ptr && t.pointee &&
+                       t.pointee->kind == TypeKind::Struct && t.pointee->struct_name == sd.name) {
+                t.pointee->struct_size  = sd.size_bytes;
+                t.pointee->struct_align = sd.align_bytes;
+            }
+        };
+        for (size_t idx : method_indices) {
+            fix_self_type(mod.functions[idx].return_type);
+            for (auto& p : mod.functions[idx].params) fix_self_type(p.type);
+        }
         mod.structs.push_back(std::move(sd));
         return true;
     }
@@ -1089,6 +1174,13 @@ private:
                 p.name = advance().text;
                 if (match(TokKind::Colon)) {
                     if (!parse_type(p.type, err)) return false;
+                } else if (p.name == "self" && !cur_struct_name_.empty()) {
+                    F1uxType st;
+                    st.kind         = TypeKind::Struct;
+                    st.struct_name  = cur_struct_name_;
+                    st.struct_size  = 8;
+                    st.struct_align = 8;
+                    p.type = F1uxType::make_ptr(st);
                 } else {
                     p.type = F1uxType::make(TypeKind::I64);
                 }
@@ -1870,7 +1962,9 @@ private:
                     expr = std::move(sl);
                 } else {
                     if (!match(TokKind::RBracket)) {
-                        err = error_at("Expected ']' after index");
+                        err = error_at(check(TokKind::Comma)
+                                           ? "Expected ']' after index\nHint: use a[i][j] for 2D indexing instead of a[i, j]"
+                                           : "Expected ']' after index");
                         return nullptr;
                     }
                     auto ix = std::make_unique<Expr>();
@@ -2694,6 +2788,20 @@ private:
         add("f1ux_net_download_file",  {ptr, ptr},        bl);
         add("f1ux_archive_extract",    {ptr, ptr},        bl);
         add("f1ux_archive_pack",       {ptr, ptr},        bl);
+        add("f1ux_json_parse",         {st, ptr},         ptr);
+        add("f1ux_json_is_valid",      {ptr},             bl);
+        add("f1ux_json_get",           {ptr, ptr},        ptr);
+        add("f1ux_json_get_str",       {ptr, ptr},        st);
+        add("f1ux_json_get_i64",       {ptr, ptr},        i64);
+        add("f1ux_json_get_f64",       {ptr, ptr},        F1uxType::make(TypeKind::F64));
+        add("f1ux_json_get_bool",      {ptr, ptr},        bl);
+        add("f1ux_json_has",           {ptr, ptr},        bl);
+        add("f1ux_json_len",           {ptr},             i64);
+        add("f1ux_json_elem",          {ptr, i64},        ptr);
+        add("f1ux_json_as_str",        {ptr},             st);
+        add("f1ux_json_as_i64",        {ptr},             i64);
+        add("f1ux_json_as_f64",        {ptr},             F1uxType::make(TypeKind::F64));
+        add("f1ux_json_as_bool",       {ptr},             bl);
         add("f1ux_str_contains",       {st, st},          bl);
         add("f1ux_str_starts_with",    {st, st},          bl);
         add("f1ux_str_trim",           {st},              st);
@@ -2931,6 +3039,26 @@ private:
                         e.inferred_type = (e.op == "last_error") ? F1uxType::make(TypeKind::Str) : F1uxType::make(TypeKind::Bool);
                         return e.inferred_type;
                     }
+                    if (ns == "json") {
+                        if (e.op == "parse" || e.op == "get" || e.op == "elem") {
+                            e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                        } else if (e.op == "get_str" || e.op == "as_str" || e.op == "last_error") {
+                            e.inferred_type = F1uxType::make(TypeKind::Str);
+                        } else if (e.op == "get_i64" || e.op == "as_i64" || e.op == "len") {
+                            e.inferred_type = F1uxType::make(TypeKind::I64);
+                        } else if (e.op == "get_f64" || e.op == "as_f64") {
+                            e.inferred_type = F1uxType::make(TypeKind::F64);
+                        } else if (e.op == "get_bool" || e.op == "as_bool" || e.op == "has" || e.op == "is_valid") {
+                            e.inferred_type = F1uxType::make(TypeKind::Bool);
+                        } else {
+                            e.inferred_type = F1uxType::make(TypeKind::Void);
+                        }
+                        return e.inferred_type;
+                    }
+                    if (ns == "mem" && e.op == "list") {
+                        e.inferred_type = F1uxType::make_list(e.target_type);
+                        return e.inferred_type;
+                    }
                     if (ns == "strings") {
                         if (e.op == "contains" || e.op == "starts_with") e.inferred_type = F1uxType::make(TypeKind::Bool);
                         else if (e.op == "trim") e.inferred_type = F1uxType::make(TypeKind::Str);
@@ -2993,9 +3121,34 @@ private:
                         return e.inferred_type;
                     }
                 }
-                infer_expr_type(*e.lhs);
+                const F1uxType lhs_t = infer_expr_type(*e.lhs);
+                std::string sname;
+                if (lhs_t.kind == TypeKind::Struct) sname = lhs_t.struct_name;
+                else if (lhs_t.kind == TypeKind::Ptr && lhs_t.pointee && lhs_t.pointee->kind == TypeKind::Struct)
+                    sname = lhs_t.pointee->struct_name;
+                if (!sname.empty()) {
+                    auto dit = fn_decls_.find(sname + "_" + e.op);
+                    if (dit != fn_decls_.end()) {
+                        for (auto& a : e.args) infer_expr_type(*a);
+                        e.inferred_type = dit->second->return_type;
+                        return e.inferred_type;
+                    }
+                }
+                if (lhs_t.kind == TypeKind::List) {
+                    for (auto& a : e.args) infer_expr_type(*a);
+                    if (e.op == "pop") {
+                        e.inferred_type = lhs_t.elem_type ? *lhs_t.elem_type : F1uxType::make(TypeKind::I64);
+                    } else if (e.op == "len") {
+                        e.inferred_type = F1uxType::make(TypeKind::I64);
+                    } else {
+                        e.inferred_type = F1uxType::make(TypeKind::Void);
+                    }
+                    return e.inferred_type;
+                }
                 if (e.op == "alloc") {
                     e.inferred_type = F1uxType::make_ptr(e.target_type);
+                } else if (e.op == "list") {
+                    e.inferred_type = F1uxType::make_list(e.target_type);
                 } else if (e.op == "used") {
                     e.inferred_type = F1uxType::make(TypeKind::I64);
                 } else if (e.op == "is_open") {
@@ -3018,7 +3171,7 @@ private:
                     } else {
                         e.inferred_type = F1uxType::make_tensor({});
                     }
-                } else if ((base.kind == TypeKind::Array || base.kind == TypeKind::Slice) && base.elem_type) {
+                } else if ((base.kind == TypeKind::Array || base.kind == TypeKind::Slice || base.kind == TypeKind::List) && base.elem_type) {
                     e.inferred_type = *base.elem_type;
                 } else if (base.kind == TypeKind::Ptr && base.pointee) {
                     e.inferred_type = *base.pointee;
@@ -4228,6 +4381,9 @@ private:
             } else if (base_t.kind == TypeKind::Slice) {
                 if (!emit_lvalue_addr(*e.lhs, err)) return false;
                 body_os_ << "    mov rax, qword ptr [rax]\n";
+            } else if (base_t.kind == TypeKind::List) {
+                if (!emit_expr(*e.lhs, 0, err)) return false;
+                body_os_ << "    mov rax, qword ptr [rax]\n";
             } else {
                 if (!emit_lvalue_addr(*e.lhs, err)) return false;
             }
@@ -4320,6 +4476,10 @@ private:
 
     bool emit_unary(Expr& e, int64_t agg_dest_off, std::string& err) {
         if (e.op == "&") {
+            if (e.lhs->kind == Expr::Kind::Index ||
+                (e.lhs->kind == Expr::Kind::Unary && (e.lhs->op == "*" || (!e.lhs->op.empty() && e.lhs->op[0] == '.')))) {
+                return emit_lvalue_addr(*e.lhs, err);
+            }
             if (e.lhs->kind != Expr::Kind::Var) {
                 err = "'&' requires a variable";
                 return false;
@@ -4434,6 +4594,12 @@ private:
             }
             const F1uxType sub_t = e.lhs->inferred_type;
             const F1uxType st_t = (sub_t.kind == TypeKind::Ptr && sub_t.pointee) ? *sub_t.pointee : sub_t;
+            if (sub_t.kind == TypeKind::List && (e.op == ".len" || e.op == ".data")) {
+                if (!emit_expr(*e.lhs, 0, err)) return false;
+                if (e.op == ".len") body_os_ << "    mov rax, qword ptr [rax + 8]\n";
+                else                body_os_ << "    mov rax, qword ptr [rax]\n";
+                return true;
+            }
             if (e.op == ".len" && st_t.kind == TypeKind::Array) {
                 body_os_ << "    mov rax, " << st_t.array_len << "\n";
                 return true;
@@ -4693,6 +4859,41 @@ private:
     bool emit_method_call(Expr& e, int64_t agg_dest_off, std::string& err) {
         const F1uxType i64_t = F1uxType::make(TypeKind::I64);
         const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+
+        {
+            const F1uxType lhs_t = e.lhs->inferred_type;
+            std::string sname;
+            if (lhs_t.kind == TypeKind::Struct) sname = lhs_t.struct_name;
+            else if (lhs_t.kind == TypeKind::Ptr && lhs_t.pointee && lhs_t.pointee->kind == TypeKind::Struct)
+                sname = lhs_t.pointee->struct_name;
+            if (!sname.empty()) {
+                const std::string mangled = sname + "_" + e.op;
+                if (fn_decls_.count(mangled) != 0) {
+                    Expr call_e;
+                    call_e.kind = Expr::Kind::Call;
+                    call_e.str_val = mangled;
+                    call_e.line = e.line;
+                    call_e.inferred_type = e.inferred_type;
+                    if (lhs_t.kind == TypeKind::Ptr) {
+                        call_e.args.push_back(std::move(e.lhs));
+                    } else {
+                        auto addr_e = std::make_unique<Expr>();
+                        addr_e->kind = Expr::Kind::Unary;
+                        addr_e->op = "&";
+                        addr_e->line = e.line;
+                        addr_e->lhs = std::move(e.lhs);
+                        addr_e->inferred_type = F1uxType::make_ptr(lhs_t);
+                        call_e.args.push_back(std::move(addr_e));
+                    }
+                    call_e.arg_names.push_back("");
+                    for (size_t i = 0; i < e.args.size(); ++i) {
+                        call_e.args.push_back(std::move(e.args[i]));
+                        call_e.arg_names.push_back(i < e.arg_names.size() ? e.arg_names[i] : "");
+                    }
+                    return emit_call(call_e, agg_dest_off, err);
+                }
+            }
+        }
 
         if (e.lhs->kind == Expr::Kind::Var && enum_decls_.count(e.lhs->str_val) != 0) {
             const EnumDecl* ed = enum_decls_[e.lhs->str_val];
@@ -4957,6 +5158,30 @@ private:
                 e.str_val = (e.op == "last_error") ? "f1ux_last_error" : ("f1ux_archive_" + e.op);
                 return emit_call(e, agg_dest_off, err);
             }
+            if (ns == "json") {
+                e.str_val = (e.op == "last_error") ? "f1ux_last_error" : ("f1ux_json_" + e.op);
+                return emit_call(e, agg_dest_off, err);
+            }
+            if (ns == "mem" && e.op == "list" && !e.args.empty()) {
+                const int64_t sa   = alloc_stack(8, 8);
+                const int64_t ssz  = alloc_stack(8, 8);
+                const int64_t sal  = alloc_stack(8, 8);
+                const int64_t scap = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sa, err)) return false;
+                const int64_t esz = std::max<int64_t>(1, e.target_type.size_bytes());
+                const int64_t eal = std::max<int64_t>(1, e.target_type.align_bytes());
+                body_os_ << "    mov qword ptr [rbp - " << ssz << "], " << esz << "\n";
+                body_os_ << "    mov qword ptr [rbp - " << sal << "], " << eal << "\n";
+                if (e.args.size() >= 2) {
+                    if (!emit_store_expr_to_slot(*e.args[1], i64_t, scap, err)) return false;
+                } else {
+                    body_os_ << "    mov qword ptr [rbp - " << scap << "], 16\n";
+                }
+                emit_abi_call("f1ux_list_create",
+                              {{ptr_t, sa}, {i64_t, ssz}, {i64_t, sal}, {i64_t, scap}},
+                              false, ptr_t, 0);
+                return true;
+            }
             if (ns == "strings") {
                 e.str_val = "f1ux_str_" + e.op;
                 return emit_call(e, agg_dest_off, err);
@@ -5084,6 +5309,68 @@ private:
             }
         }
 
+        if (e.lhs->inferred_type.kind == TypeKind::List) {
+            const F1uxType elem_t = e.lhs->inferred_type.elem_type
+                                        ? *e.lhs->inferred_type.elem_type
+                                        : F1uxType::make(TypeKind::I64);
+            if (e.op == "push" && e.args.size() == 1) {
+                const int64_t slist    = alloc_stack(8, 8);
+                const int64_t val_slot = alloc_stack(std::max<int64_t>(8, elem_t.size_bytes()), elem_t.align_bytes());
+                const int64_t sptr     = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.lhs, ptr_t, slist, err)) return false;
+                if (!emit_store_expr_to_slot(*e.args[0], elem_t, val_slot, err)) return false;
+                body_os_ << "    lea rax, [rbp - " << val_slot << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << sptr << "], rax\n";
+                emit_abi_call("f1ux_list_push", {{ptr_t, slist}, {ptr_t, sptr}},
+                              false, F1uxType::make(TypeKind::Void), 0);
+                return true;
+            }
+            if (e.op == "pop" && e.args.empty()) {
+                const int64_t slist    = alloc_stack(8, 8);
+                const int64_t out_slot = alloc_stack(std::max<int64_t>(8, elem_t.size_bytes()), elem_t.align_bytes());
+                const int64_t sout_ptr = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.lhs, ptr_t, slist, err)) return false;
+                body_os_ << "    lea rax, [rbp - " << out_slot << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << sout_ptr << "], rax\n";
+                emit_abi_call("f1ux_list_pop", {{ptr_t, slist}, {ptr_t, sout_ptr}},
+                              false, F1uxType::make(TypeKind::Bool), 0);
+                body_os_ << "    lea rax, [rbp - " << out_slot << "]\n";
+                emit_load_from_addr_rax(elem_t, agg_dest_off);
+                return true;
+            }
+            if (e.op == "len" && e.args.empty()) {
+                if (!emit_expr(*e.lhs, 0, err)) return false;
+                body_os_ << "    mov rax, qword ptr [rax + 8]\n";
+                return true;
+            }
+            if (e.op == "clear" && e.args.empty()) {
+                const int64_t slist = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.lhs, ptr_t, slist, err)) return false;
+                emit_abi_call("f1ux_list_clear", {{ptr_t, slist}},
+                              false, F1uxType::make(TypeKind::Void), 0);
+                return true;
+            }
+        }
+        if (e.op == "list" && e.args.size() <= 1) {
+            const int64_t sa   = alloc_stack(8, 8);
+            const int64_t ssz  = alloc_stack(8, 8);
+            const int64_t sal  = alloc_stack(8, 8);
+            const int64_t scap = alloc_stack(8, 8);
+            if (!emit_store_expr_to_slot(*e.lhs, ptr_t, sa, err)) return false;
+            const int64_t esz = std::max<int64_t>(1, e.target_type.size_bytes());
+            const int64_t eal = std::max<int64_t>(1, e.target_type.align_bytes());
+            body_os_ << "    mov qword ptr [rbp - " << ssz << "], " << esz << "\n";
+            body_os_ << "    mov qword ptr [rbp - " << sal << "], " << eal << "\n";
+            if (!e.args.empty()) {
+                if (!emit_store_expr_to_slot(*e.args[0], i64_t, scap, err)) return false;
+            } else {
+                body_os_ << "    mov qword ptr [rbp - " << scap << "], 16\n";
+            }
+            emit_abi_call("f1ux_list_create",
+                          {{ptr_t, sa}, {i64_t, ssz}, {i64_t, sal}, {i64_t, scap}},
+                          false, ptr_t, 0);
+            return true;
+        }
         if (e.op == "alloc" && e.args.size() == 1) {
             const int64_t sa  = alloc_stack(8, 8);
             const int64_t ssz = alloc_stack(8, 8);
@@ -5215,6 +5502,16 @@ private:
             return true;
         }
         err = "Unknown method '" + e.op + "' at line " + std::to_string(e.line);
+        if (e.lhs->kind == Expr::Kind::Var) {
+            const std::string& ns = e.lhs->str_val;
+            if (ns == "io" || ns == "mem" || ns == "json" || ns == "net" ||
+                ns == "archive" || ns == "ml" || ns == "strings" || ns == "os" ||
+                ns == "input" || ns == "gfx" || ns == "thread") {
+                err += "\nHint: run 'f1ux doc " + ns + "' to see available functions.";
+            }
+        } else if (e.lhs->inferred_type.kind == TypeKind::List) {
+            err += "\nHint: list[T] supports .push(val), .pop(), .len(), .clear(), and .len.";
+        }
         return false;
     }
 

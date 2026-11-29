@@ -227,4 +227,66 @@ size_t f1ux_arena_capacity(const F1uxArena* arena) {
     return arena ? arena->total_capacity : 0;
 }
 
+F1uxList* f1ux_list_create(F1uxArena* arena, int64_t elem_size, int64_t elem_align, int64_t initial_cap) {
+    if (!arena) return nullptr;
+    if (elem_size < 1) elem_size = 1;
+    if (elem_align < 1) elem_align = 8;
+    if (initial_cap < 4) initial_cap = 4;
+    auto* list = static_cast<F1uxList*>(f1ux_arena_alloc_aligned(arena, sizeof(F1uxList), alignof(F1uxList)));
+    if (!list) return nullptr;
+    void* data = f1ux_arena_alloc_aligned(arena, static_cast<size_t>(initial_cap) * static_cast<size_t>(elem_size),
+                                          static_cast<size_t>(elem_align));
+    if (!data) return nullptr;
+    list->data       = data;
+    list->len        = 0;
+    list->cap        = initial_cap;
+    list->elem_size  = elem_size;
+    list->elem_align = elem_align;
+    list->arena      = arena;
+    return list;
+}
+
+void f1ux_list_push(F1uxList* list, const void* elem_ptr) {
+    if (!list || !elem_ptr || !list->arena) return;
+    if (list->len >= list->cap) {
+        const int64_t new_cap = (list->cap > 0) ? (list->cap * 2) : 8;
+        void* new_data = f1ux_arena_alloc_aligned(list->arena,
+                                                  static_cast<size_t>(new_cap) * static_cast<size_t>(list->elem_size),
+                                                  static_cast<size_t>(list->elem_align));
+        if (!new_data) return;
+        if (list->len > 0 && list->data) {
+            std::memcpy(new_data, list->data, static_cast<size_t>(list->len) * static_cast<size_t>(list->elem_size));
+        }
+        list->data = new_data;
+        list->cap  = new_cap;
+    }
+    std::memcpy(static_cast<uint8_t*>(list->data) + static_cast<size_t>(list->len) * static_cast<size_t>(list->elem_size),
+                elem_ptr, static_cast<size_t>(list->elem_size));
+    list->len += 1;
+}
+
+bool f1ux_list_pop(F1uxList* list, void* out_elem) {
+    if (!list || list->len <= 0) {
+        if (list && out_elem && list->elem_size > 0) {
+            std::memset(out_elem, 0, static_cast<size_t>(list->elem_size));
+        }
+        return false;
+    }
+    list->len -= 1;
+    if (out_elem) {
+        std::memcpy(out_elem,
+                    static_cast<const uint8_t*>(list->data) + static_cast<size_t>(list->len) * static_cast<size_t>(list->elem_size),
+                    static_cast<size_t>(list->elem_size));
+    }
+    return true;
+}
+
+void f1ux_list_clear(F1uxList* list) {
+    if (list) list->len = 0;
+}
+
+int64_t f1ux_list_len(const F1uxList* list) {
+    return list ? list->len : 0;
+}
+
 } // extern "C"

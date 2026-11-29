@@ -360,10 +360,25 @@ int cmd_new(const std::string& name) {
         "    f1ux_tensor_destroy(c)\n"
         "    return 0\n";
 
+    const std::string agents_md =
+        "# F1ux Project Guide (for AI Agents & Developers)\n\n"
+        "## Syntax Rules\n"
+        "- Python-style 4-space indentation with `:`. No `{ }`, no `;`.\n"
+        "- Variables: `let x: i64 = 1`, `let mut y = 2.0`.\n"
+        "- Structs & methods: `struct Foo:` with `fn update(self, dt: f64):` (`self` is `ptr[Foo]`).\n"
+        "- Struct literals use parentheses: `Foo(1.0, 2.0)` (never `Foo { ... }`).\n"
+        "- Dynamic lists (arena-backed): `let xs: list[i64] = arena.list[i64]()` -> `.push(v)`, `.pop()`, `.len`, `.clear()`, `xs[i]`.\n"
+        "- 2D tensor indexing: `t[i][j]` (never `t[i, j]`).\n\n"
+        "## CLI Workflow\n"
+        "- `f1ux check src/main.f1x` — fast syntax & type check\n"
+        "- `f1ux doc [module]` — print exact stdlib signatures (`io`, `mem`, `json`, `net`, `archive`, `ml`, `strings`, `os`, `gfx`, `input`, `math`, `thread`)\n"
+        "- `f1ux run` — compile and run project\n";
+
     std::string err;
     if (!write_text_file(root / "project.f1xproj", proj_toml, err) ||
         !write_text_file(root / "include" / "ffi_math.f1xh", header_f1xh, err) ||
-        !write_text_file(root / "src" / "main.f1x", main_f1x, err)) {
+        !write_text_file(root / "src" / "main.f1x", main_f1x, err) ||
+        !write_text_file(root / "AGENTS.md", agents_md, err)) {
         std::cerr << "Error: " << err << "\n";
         return 1;
     }
@@ -371,7 +386,8 @@ int cmd_new(const std::string& name) {
     std::cout << "Created F1ux project '" << name << "':\n"
               << "  " << (root / "project.f1xproj").string() << "\n"
               << "  " << (root / "src" / "main.f1x").string() << "\n"
-              << "  " << (root / "include" / "ffi_math.f1xh").string() << "\n";
+              << "  " << (root / "include" / "ffi_math.f1xh").string() << "\n"
+              << "  " << (root / "AGENTS.md").string() << "\n";
     return 0;
 }
 
@@ -479,6 +495,103 @@ bool build_project_internal(const f1ux::F1uxProjectConfig& cfg,
     return true;
 }
 
+int cmd_doc(const std::string& mod) {
+    struct ModDoc { const char* name; const char* summary; const char* body; };
+    static const ModDoc docs[] = {
+        {"io", "File system, hashing & diagnostics",
+         "  io.read_file(path: str, arena: ptr) -> str\n"
+         "  io.write_file(path: str, data: str) -> bool\n"
+         "  io.file_exists(path: str) -> bool\n"
+         "  io.mkdir(path: str) -> bool\n"
+         "  io.is_dir(path: str) -> bool\n"
+         "  io.remove(path: str) -> bool\n"
+         "  io.remove_tree(path: str) -> bool\n"
+         "  io.remove_tree_in(root_dir: str, path: str) -> bool\n"
+         "  io.copy_file(src: str, dst: str) -> bool\n"
+         "  io.list_dir(path: str, arena: ptr) -> slice[str]\n"
+         "  io.sha256(path: str, arena: ptr) -> str\n"
+         "  io.sha256_str(data: str, arena: ptr) -> str\n"
+         "  io.last_error() -> str\n"},
+        {"mem", "Arena allocator & dynamic list[T]",
+         "  mem.arena_create(capacity_bytes: i64) -> ptr\n"
+         "  arena.alloc[T](count: i64) -> ptr[T]\n"
+         "  arena.list[T](cap?: i64) -> list[T]\n"
+         "  mem.list[T](arena: ptr, cap?: i64) -> list[T]\n"
+         "  arena.used() -> i64 | arena.reset() | arena.destroy()\n"
+         "  list[T]: .push(val: T), .pop() -> T, .len() -> i64, .len, .clear(), xs[i]\n"},
+        {"json", "JSON parser over mem.Arena",
+         "  json.parse(text: str, arena: ptr) -> ptr\n"
+         "  json.is_valid(val: ptr) -> bool\n"
+         "  json.has(obj: ptr, key: str) -> bool\n"
+         "  json.get(obj: ptr, key: str) -> ptr\n"
+         "  json.get_str(obj: ptr, key: str) -> str\n"
+         "  json.get_i64(obj: ptr, key: str) -> i64\n"
+         "  json.get_f64(obj: ptr, key: str) -> f64\n"
+         "  json.get_bool(obj: ptr, key: str) -> bool\n"
+         "  json.len(val: ptr) -> i64\n"
+         "  json.elem(arr: ptr, idx: i64) -> ptr\n"
+         "  json.as_str(val: ptr) -> str | as_i64 | as_f64 | as_bool\n"
+         "  json.last_error() -> str\n"},
+        {"net", "HTTP(S) & TCP sockets",
+         "  net.http_get(url: str, arena: ptr) -> str\n"
+         "  net.download_file(url: str, dest_path: str) -> bool\n"
+         "  net.tcp_connect(host: str, port: i32) -> i64\n"
+         "  net.tcp_listen(port: i32) -> i64 | tcp_accept(srv: i64) -> i64\n"
+         "  net.send(sock: i64, data: ptr, len: i64) -> i32\n"
+         "  net.recv(sock: i64, buf: ptr, len: i64) -> i32\n"
+         "  net.close(sock: i64) | net.last_error() -> str\n"},
+        {"archive", "Safe tar/zip pack & extract",
+         "  archive.pack(src_dir: str, archive_path: str) -> bool\n"
+         "  archive.extract(archive_path: str, dest_dir: str) -> bool\n"
+         "  archive.last_error() -> str\n"},
+        {"ml", "Tensors, GGUF, quantized matmul & GPU",
+         "  zeros(rows, cols) / randn(rows, cols) / matmul(a, b, c)\n"
+         "  ml.has_cuda() -> bool | ml.has_rocm() -> bool | ml.device() -> str\n"
+         "  ml.gguf_open(path: str) -> ptr | ml.gguf_tensor(gguf, name: str) -> tensor\n"
+         "  ml.matmul_q4_k(x, qdata, out, M, N, K) / matmul_q6_k / matmul_q8_0\n"
+         "  ml.rmsnorm / ml.rope / ml.softmax / ml.silu_mul / ml.argmax\n"
+         "  ml.tokenizer_load(gguf: ptr) -> ptr | ml.tokenizer_encode / decode\n"},
+        {"strings", "String utilities",
+         "  strings.contains(s: str, sub: str) -> bool\n"
+         "  strings.starts_with(s: str, prefix: str) -> bool\n"
+         "  strings.trim(s: str) -> str\n"
+         "  strings.split(s: str, delim: str, arena: ptr) -> slice[str]\n"
+         "  strings.parse_i64(s: str) -> i64 | strings.parse_f32(s: str) -> f32\n"},
+        {"os", "Process args, env & shell",
+         "  os.args() -> slice[str] | os.env(name: str) -> str | os.exit(code: i32)\n"
+         "  f1ux_run_command(cmd: str) -> i32\n"},
+        {"gfx", "2D/3D Window & Sokol rendering",
+         "  gfx.create_window(w: i32, h: i32, title: str) -> ptr\n"
+         "  win.is_open() -> bool | win.clear(color: vec4) | win.present() | win.close()\n"
+         "  gfx.draw_text(win, text, x, y, size, color) | draw_rect | draw_circle | draw_line\n"},
+        {"input", "Keyboard & mouse state",
+         "  input.is_key_down(key: i32) -> bool | is_key_pressed(key: i32) -> bool\n"
+         "  input.mouse_pos() -> vec2 | input.is_mouse_down(btn: i32) -> bool\n"},
+        {"math", "Math & linear algebra",
+         "  sqrt, sin, cos, tan, exp, log, pow, abs, min, max, clamp, lerp\n"},
+        {"thread", "OS threads & mutexes",
+         "  thread.spawn(fn_ptr, arg: ptr) -> ptr | thread.join(t: ptr)\n"
+         "  thread.mutex_create() -> ptr | mutex_lock | mutex_unlock | mutex_destroy\n"}
+    };
+    if (mod.empty()) {
+        std::cout << "F1ux Standard Library Modules (run 'f1ux doc <module>' for signatures):\n\n";
+        for (const auto& d : docs) {
+            std::cout << "  " << d.name;
+            for (size_t k = std::strlen(d.name); k < 10; ++k) std::cout << ' ';
+            std::cout << " - " << d.summary << "\n";
+        }
+        return 0;
+    }
+    for (const auto& d : docs) {
+        if (mod == d.name) {
+            std::cout << "[" << d.name << "] " << d.summary << "\n\n" << d.body;
+            return 0;
+        }
+    }
+    std::cerr << "Unknown module '" << mod << "'. Run 'f1ux doc' to list modules.\n";
+    return 1;
+}
+
 void print_usage() {
     std::cout << "F1ux Compiler & Build Driver"
 #ifdef F1UX_VERSION
@@ -493,6 +606,7 @@ void print_usage() {
               << "  f1ux compile <file.f1x> [-o <out>] [--target <os-arch>] [--release]\n"
               << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib]\n"
               << "  f1ux check   <file.f1x>                        Type-check and validate code\n"
+              << "  f1ux doc     [module]                          Show stdlib module signatures\n"
               << "  f1ux bench   <file.f1x>                        Compile (-O3, AVX2) and benchmark (100 runs)\n";
 }
 
@@ -508,6 +622,10 @@ int main(int argc, char** argv) {
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         print_usage();
         return 0;
+    }
+
+    if (cmd == "doc") {
+        return cmd_doc(argc >= 3 ? argv[2] : "");
     }
 
     if (cmd == "new") {

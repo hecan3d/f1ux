@@ -562,6 +562,39 @@ F1UX_API int32_t   f1ux_run_command(const char* command);
 /* То же, но без всплывающего консольного окна (Windows: CREATE_NO_WINDOW) */
 F1UX_API int32_t   f1ux_run_command_quiet(const char* command);
 
+/* Dynamic list over F1uxArena */
+typedef struct F1uxList {
+    void*      data;
+    int64_t    len;
+    int64_t    cap;
+    int64_t    elem_size;
+    int64_t    elem_align;
+    F1uxArena* arena;
+} F1uxList;
+
+F1UX_API F1uxList* f1ux_list_create(F1uxArena* arena, int64_t elem_size, int64_t elem_align, int64_t initial_cap);
+F1UX_API void      f1ux_list_push(F1uxList* list, const void* elem_ptr);
+F1UX_API bool      f1ux_list_pop(F1uxList* list, void* out_elem);
+F1UX_API void      f1ux_list_clear(F1uxList* list);
+F1UX_API int64_t   f1ux_list_len(const F1uxList* list);
+
+/* JSON parser over F1uxArena */
+typedef struct F1uxJsonVal F1uxJsonVal;
+F1UX_API F1uxJsonVal* f1ux_json_parse(F1uxStr text, F1uxArena* arena);
+F1UX_API bool         f1ux_json_is_valid(const F1uxJsonVal* val);
+F1UX_API F1uxJsonVal* f1ux_json_get(const F1uxJsonVal* obj, const char* key);
+F1UX_API F1uxStr      f1ux_json_get_str(const F1uxJsonVal* obj, const char* key);
+F1UX_API int64_t      f1ux_json_get_i64(const F1uxJsonVal* obj, const char* key);
+F1UX_API double       f1ux_json_get_f64(const F1uxJsonVal* obj, const char* key);
+F1UX_API bool         f1ux_json_get_bool(const F1uxJsonVal* obj, const char* key);
+F1UX_API bool         f1ux_json_has(const F1uxJsonVal* obj, const char* key);
+F1UX_API int64_t      f1ux_json_len(const F1uxJsonVal* val);
+F1UX_API F1uxJsonVal* f1ux_json_elem(const F1uxJsonVal* arr, int64_t idx);
+F1UX_API F1uxStr      f1ux_json_as_str(const F1uxJsonVal* val);
+F1UX_API int64_t      f1ux_json_as_i64(const F1uxJsonVal* val);
+F1UX_API double       f1ux_json_as_f64(const F1uxJsonVal* val);
+F1UX_API bool         f1ux_json_as_bool(const F1uxJsonVal* val);
+
 #ifdef __cplusplus
 }
 #endif

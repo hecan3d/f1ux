@@ -1,10 +1,11 @@
-# F1ux Language Reference for AI / LLMs (v1.1)
+# F1ux Language Reference for AI / LLMs (v1.2)
 
 F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python-like 4-space indentation, zero GC, linear arenas, AVX2 tensors, and built-in graphics.
 
 ## 1. CLI Commands
 - `f1ux run <file.f1x>` — compile and run a single file (or project if no file given)
 - `f1ux check <file.f1x>` — fast syntax, type, and tensor shape check (no linking)
+- `f1ux doc [module]` — print stdlib module signatures in terminal
 - `f1ux build <file.f1x>` — build native executable (`--release`, `-O0..-O3`, `--freestanding`, `--kernel-mode`)
 - `f1ux bench <file.f1x>` — compile with `-O3` + AVX2 and benchmark (warmup + 100 runs)
 
@@ -14,13 +15,13 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 - **Variables:** `let x = 10` or `let x: i32 = 10`. Constants: `const N: i32 = 16`.
 - **Arenas:** `let ar = mem.arena_create(4096)`. NEVER `mem.Arena(4096)`.
 - **Pointers:** `ptr[T]`, field access uses `.` (`p.x`), NEVER `p->x`.
-- **No classes / no GC / no exceptions / no `self` methods on structs.**
+- **No classes / no inheritance / no GC / no exceptions.** Structs CAN have methods (`fn update(self, dt: f64):`) where bare `self` defaults to `ptr[Struct]`. Struct literals use `StructName(args...)`, NEVER `{ ... }`.
 - **Indentation:** Strictly 4 spaces per level. Tabs are forbidden.
 - **Always verify:** Run `f1ux check <file.f1x>` after writing code.
 
 ## 3. Core Syntax & Types
 - **Scalars:** `void`, `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `str`
-- **Composites:** `ptr[T]`, `arr[T, N]`, `slice[T]`, `vec2`, `vec3`, `vec4`, `mat4`, `tensor[f32, D1, D2]`
+- **Composites:** `ptr[T]`, `arr[T, N]`, `slice[T]`, `list[T]`, `vec2`, `vec3`, `vec4`, `mat4`, `tensor[f32, D1, D2]`
 - **Operators:** `+ - * / % **`, `@` (matmul), `and or not`, `== != < <= > >=`, `& | ^ << >>`, `as` (cast)
 - **Control flow:** `if cond: ... elif cond: ... else: ...`, `while cond: ...`, `for i in 0..10:` (or `0..=10`, `step 2`), `break`, `continue`, `return`
 - **Structs:**
@@ -29,6 +30,9 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
   struct Body:
       pos: vec3
       mass: f32 = 1.0
+
+      fn move(self, dp: vec3):
+          self.pos = self.pos + dp
   ```
 - **Enums & exhaustive `match`:**
   ```python
@@ -60,6 +64,8 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 ### `import mem`
 - `mem.arena_create(bytes: i64) -> ptr[Arena]`
 - `ar.alloc[T](count: i64) -> ptr[T]`
+- `ar.list[T](cap?: i64) -> list[T]`, `mem.list[T](ar: ptr[Arena], cap?: i64) -> list[T]`
+- `list[T]` methods: `.push(val: T)`, `.pop() -> T`, `.len() -> i64`, `.len`, `.clear()`, `xs[i]`
 - `ar.used() -> i64`, `ar.reset()`, `ar.destroy()`
 
 ### `import io`
@@ -104,7 +110,8 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 - `strings.trim(s: str) -> str`, `strings.split(s: str, delim: str, arena: ptr[Arena]) -> slice[str]`
 - `strings.parse_i64(s: str) -> i64`, `strings.parse_f32(s: str) -> f32`
 
-### `import thread`, `import net`, `import archive`, `import os`
+### `import thread`, `import net`, `import archive`, `import json`, `import os`
+- `json.parse(text: str, arena: ptr[Arena]) -> ptr[void]`, `json.is_valid(val) -> bool`, `json.has(obj, key: str) -> bool`, `json.get(obj, key: str) -> ptr[void]`, `json.get_str/get_i64/get_f64/get_bool(obj, key: str)`, `json.len(arr) -> i64`, `json.elem(arr, idx: i64) -> ptr[void]`, `json.as_str/as_i64/as_f64/as_bool(val)`, `json.last_error() -> str`
 - `thread.spawn(fn_ptr, arg: ptr[u8]) -> ptr[void]`, `thread.join(t)`, `thread.cpu_count() -> i32`, `thread.sleep_ms(ms: i32)`
 - `thread.mutex_create() -> ptr[void]`, `thread.mutex_lock(m)`, `thread.mutex_unlock(m)`, `thread.mutex_destroy(m)`
 - `net.tcp_connect(host: str, port: i32) -> i64`, `net.tcp_listen(port: i32) -> i64`, `net.tcp_accept(srv: i64) -> i64`, `net.send(sock, data: slice[u8]) -> i32`, `net.recv(sock, buf: slice[u8]) -> i32`, `net.close(sock)`

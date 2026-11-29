@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(F1ux VERSION 1.1.0 LANGUAGES C CXX)
+project(F1ux VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,6 +59,7 @@ if(F1UX_BUILD_RUNTIME)
         runtime/src/rt_net.cpp
         runtime/src/rt_strings.cpp
         runtime/src/rt_os.cpp
+        runtime/src/rt_json.cpp
     )
     add_library(F1ux::runtime ALIAS f1ux_runtime)
 

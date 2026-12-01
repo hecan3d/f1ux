@@ -1,0 +1,94 @@
+import ml
+import io
+
+fn abs_f32(x: f32) -> f32:
+    if x < 0.0:
+        return -x
+    return x
+
+fn main() -> i32:
+    # 1. Test mmap_open / mmap_size / mmap_data / mmap_close
+    let mf = io.mmap_open("tests\\11_tensor_avx2.f1x")
+    let msz = io.mmap_size(mf)
+    let mptr = io.mmap_data(mf)
+    if msz <= 0:
+        print("FAIL: mmap_open / mmap_size")
+        io.mmap_close(mf)
+        return 1
+    io.mmap_close(mf)
+    print("mmap_size=", msz)
+
+    # 2. Test in-place / _into ops vs _new ops
+    ml.seed(101)
+    let x = ml.randn([2, 8])
+    let w = ml.zeros([8])
+    f1ux_tensor_fill_randn(w)
+
+    let ref_rms = ml.rms_norm(x, w, 0.00001)
+    let out_rms = ml.zeros([2, 8])
+    ml.rms_norm_into(x, w, 0.00001, out_rms)
+    for r in 0..2:
+        for c in 0..8:
+            if abs_f32(ref_rms[r][c] - out_rms[r][c]) > 0.0001:
+                print("FAIL: rms_norm_into")
+                return 1
+
+    let g = ml.randn([2, 8])
+    let u = ml.randn([2, 8])
+    let ref_sm = ml.mul(ml.silu(g), u)
+    let out_sm = ml.zeros([2, 8])
+    ml.silu_mul_into(g, u, out_sm)
+    for r in 0..2:
+        for c in 0..8:
+            if abs_f32(ref_sm[r][c] - out_sm[r][c]) > 0.0001:
+                print("FAIL: silu_mul_into")
+                return 1
+
+    # 3. Test RoPE & RoPE NeoX (precomputed tables + inplace)
+    let ref_rope = ml.rope(x, 5, 10000.0)
+    let inp_rope = ml.add(x, ml.zeros([2, 8]))
+    ml.rope_inplace(inp_rope, 5, 10000.0)
+    for r in 0..2:
+        for c in 0..8:
+            if abs_f32(ref_rope[r][c] - inp_rope[r][c]) > 0.0001:
+                print("FAIL: rope_inplace")
+                return 1
+
+    let ref_neox = ml.rope_neox(x, 5, 10000.0)
+    let inp_neox = ml.add(x, ml.zeros([2, 8]))
+    ml.rope_neox_inplace(inp_neox, 5, 10000.0)
+    for r in 0..2:
+        for c in 0..8:
+            if abs_f32(ref_neox[r][c] - inp_neox[r][c]) > 0.0001:
+                print("FAIL: rope_neox_inplace")
+                return 1
+
+    # 4. Test attention_step_into (multi-head + thread_local scores + AVX2)
+    let q = ml.randn([1, 16])
+    let kc = ml.zeros([4, 8])
+    let vc = ml.zeros([4, 8])
+    let kv = ml.randn([1, 8])
+    ml.kv_cache_update(kc, 0, kv)
+    ml.kv_cache_update(vc, 0, kv)
+    let attn_ref = ml.attention_step(q, kc, vc, 0, 4, 2, 4)
+    let attn_into = ml.zeros([1, 16])
+    ml.attention_step_into(q, kc, vc, 0, 4, 2, 4, attn_into)
+    for c in 0..16:
+        if abs_f32(attn_ref[0][c] - attn_into[0][c]) > 0.0001:
+            print("FAIL: attention_step_into")
+            return 1
+
+    # 5. Optional CUDA resident pipeline check if GPU is present
+    if ml.has_cuda():
+        ml.set_device("cuda")
+        let gpu_rms = ml.zeros([2, 8])
+        ml.rms_norm_into(x, w, 0.00001, gpu_rms)
+        ml.add_inplace(gpu_rms, out_sm)
+        ml.silu_inplace(gpu_rms)
+        ml.gpu_sync()
+        ml.to_cpu(gpu_rms)
+        ml.set_device("cpu")
+        print("cuda_check=ok")
+
+    print("ALL PERF OPS PASSED")
+    return 0

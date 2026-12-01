@@ -19,6 +19,8 @@
     #include <windows.h>
 #else
     #include <cerrno>
+    #include <fcntl.h>
+    #include <sys/mman.h>
     #include <sys/wait.h>
     #include <unistd.h>
 #endif
@@ -261,6 +263,110 @@ bool f1ux_write_entire_file(const char* path, const void* data, int64_t size_byt
     const int64_t written = (size_bytes > 0) ? f1ux_file_write(f, data, size_bytes) : 0;
     f1ux_file_close(f);
     return written == size_bytes;
+}
+
+F1uxMappedFile* f1ux_mmap_open(const char* path) {
+    if (!path || !*path) {
+        return nullptr;
+    }
+#if defined(_WIN32)
+    HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(hFile, &li) || li.QuadPart < 0) {
+        CloseHandle(hFile);
+        return nullptr;
+    }
+    const int64_t size = static_cast<int64_t>(li.QuadPart);
+    if (size == 0) {
+        auto* mf = static_cast<F1uxMappedFile*>(std::calloc(1, sizeof(F1uxMappedFile)));
+        if (!mf) { CloseHandle(hFile); return nullptr; }
+        mf->_impl_file = static_cast<void*>(hFile);
+        return mf;
+    }
+    HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMap) {
+        CloseHandle(hFile);
+        return nullptr;
+    }
+    void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    if (!view) {
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        return nullptr;
+    }
+    auto* mf = static_cast<F1uxMappedFile*>(std::calloc(1, sizeof(F1uxMappedFile)));
+    if (!mf) {
+        UnmapViewOfFile(view);
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        return nullptr;
+    }
+    mf->data = static_cast<const uint8_t*>(view);
+    mf->size = size;
+    mf->_impl_file = static_cast<void*>(hFile);
+    mf->_impl_map  = static_cast<void*>(hMap);
+    return mf;
+#else
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0) {
+        return nullptr;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        return nullptr;
+    }
+    const int64_t size = static_cast<int64_t>(st.st_size);
+    if (size == 0) {
+        auto* mf = static_cast<F1uxMappedFile*>(std::calloc(1, sizeof(F1uxMappedFile)));
+        if (!mf) { ::close(fd); return nullptr; }
+        mf->_impl_file = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
+        return mf;
+    }
+    void* view = ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (view == MAP_FAILED) {
+        ::close(fd);
+        return nullptr;
+    }
+    auto* mf = static_cast<F1uxMappedFile*>(std::calloc(1, sizeof(F1uxMappedFile)));
+    if (!mf) {
+        ::munmap(view, static_cast<size_t>(size));
+        ::close(fd);
+        return nullptr;
+    }
+    mf->data = static_cast<const uint8_t*>(view);
+    mf->size = size;
+    mf->_impl_file = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
+    return mf;
+#endif
+}
+
+void f1ux_mmap_close(F1uxMappedFile* mf) {
+    if (!mf) return;
+#if defined(_WIN32)
+    if (mf->data) UnmapViewOfFile(mf->data);
+    if (mf->_impl_map) CloseHandle(static_cast<HANDLE>(mf->_impl_map));
+    if (mf->_impl_file) CloseHandle(static_cast<HANDLE>(mf->_impl_file));
+#else
+    if (mf->data && mf->size > 0) {
+        ::munmap(const_cast<uint8_t*>(mf->data), static_cast<size_t>(mf->size));
+    }
+    int fd = static_cast<int>(reinterpret_cast<intptr_t>(mf->_impl_file));
+    if (fd >= 0) ::close(fd);
+#endif
+    std::free(mf);
+}
+
+const void* f1ux_mmap_data(const F1uxMappedFile* mf) {
+    return mf ? static_cast<const void*>(mf->data) : nullptr;
+}
+
+int64_t f1ux_mmap_size(const F1uxMappedFile* mf) {
+    return mf ? mf->size : 0;
 }
 
 int32_t f1ux_run_command(const char* command) {

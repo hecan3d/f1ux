@@ -1,0 +1,159 @@
+import ml
+
+fn abs_f32(x: f32) -> f32:
+    if x < 0.0:
+        return -x
+    return x
+
+fn check_matmul() -> i32:
+    ml.seed(123)
+    let a = ml.randn([2, 3])
+    let b = ml.randn([3, 4])
+    let d_out = ml.randn([2, 4])
+
+    let da = ml.grad(a)
+    let db = ml.grad(b)
+    ml.zero_grad(a)
+    ml.zero_grad(b)
+    ml.matmul_backward(a, b, d_out, da, db)
+
+    let eps: f32 = 0.001
+    let mut max_err: f32 = 0.0
+
+    for r in 0..2:
+        for c in 0..3:
+            let orig = a[r][c]
+            a[r][c] = orig + eps
+            let out_p = a @ b
+            let loss_p = f1ux_tensor_dot(out_p, d_out)
+            a[r][c] = orig - eps
+            let out_m = a @ b
+            let loss_m = f1ux_tensor_dot(out_m, d_out)
+            a[r][c] = orig
+            let num_g = (loss_p - loss_m) / (2.0 * eps)
+            let err = abs_f32(num_g - da[r][c])
+            if err > max_err:
+                max_err = err
+
+    for r in 0..3:
+        for c in 0..4:
+            let orig = b[r][c]
+            b[r][c] = orig + eps
+            let out_p = a @ b
+            let loss_p = f1ux_tensor_dot(out_p, d_out)
+            b[r][c] = orig - eps
+            let out_m = a @ b
+            let loss_m = f1ux_tensor_dot(out_m, d_out)
+            b[r][c] = orig
+            let num_g = (loss_p - loss_m) / (2.0 * eps)
+            let err = abs_f32(num_g - db[r][c])
+            if err > max_err:
+                max_err = err
+
+    print("matmul_backward max_err=", max_err)
+    if max_err > 0.005:
+        return 1
+    return 0
+
+fn check_rmsnorm() -> i32:
+    ml.seed(456)
+    let x = ml.randn([2, 4])
+    let w = ml.zeros([4])
+    f1ux_tensor_fill_randn(w)
+    let d_out = ml.randn([2, 4])
+    let norm_eps: f32 = 0.00001
+
+    let dx = ml.grad(x)
+    let dw = ml.grad(w)
+    ml.zero_grad(x)
+    ml.zero_grad(w)
+    ml.rmsnorm_backward(x, w, d_out, norm_eps, dx, dw)
+
+    let eps: f32 = 0.001
+    let mut max_err_x: f32 = 0.0
+    let mut max_err_w: f32 = 0.0
+
+    for r in 0..2:
+        for c in 0..4:
+            let orig = x[r][c]
+            x[r][c] = orig + eps
+            let out_p = ml.rms_norm(x, w, norm_eps)
+            let loss_p = f1ux_tensor_dot(out_p, d_out)
+            x[r][c] = orig - eps
+            let out_m = ml.rms_norm(x, w, norm_eps)
+            let loss_m = f1ux_tensor_dot(out_m, d_out)
+            x[r][c] = orig
+            let num_g = (loss_p - loss_m) / (2.0 * eps)
+            let err = abs_f32(num_g - dx[r][c])
+            if err > max_err_x:
+                max_err_x = err
+
+    for c in 0..4:
+        let orig = w[c]
+        w[c] = orig + eps
+        let out_p = ml.rms_norm(x, w, norm_eps)
+        let loss_p = f1ux_tensor_dot(out_p, d_out)
+        w[c] = orig - eps
+        let out_m = ml.rms_norm(x, w, norm_eps)
+        let loss_m = f1ux_tensor_dot(out_m, d_out)
+        w[c] = orig
+        let num_g = (loss_p - loss_m) / (2.0 * eps)
+        let err = abs_f32(num_g - dw[c])
+        if err > max_err_w:
+            max_err_w = err
+
+    print("rmsnorm_backward max_err_x=", max_err_x, "max_err_w=", max_err_w)
+    if max_err_x > 0.005 or max_err_w > 0.005:
+        return 1
+    return 0
+
+fn check_cross_entropy() -> i32:
+    ml.seed(789)
+    let logits = ml.randn([3, 5])
+    let targets = [2, 0, 4]
+
+    let dl = ml.grad(logits)
+    ml.zero_grad(logits)
+    ml.cross_entropy_loss_backward(logits, targets, dl)
+
+    let eps: f32 = 0.001
+    let mut max_err: f32 = 0.0
+
+    for r in 0..3:
+        for c in 0..5:
+            let orig = logits[r][c]
+            logits[r][c] = orig + eps
+            let lp = ml.cross_entropy_loss(logits, targets)
+            logits[r][c] = orig - eps
+            let lm = ml.cross_entropy_loss(logits, targets)
+            logits[r][c] = orig
+            let num_g = (lp - lm) / (2.0 * eps)
+            let err = abs_f32(num_g - dl[r][c])
+            if err > max_err:
+                max_err = err
+
+    # Verify max_logit stability with +1000 shift (exp(1000) would overflow without max_logit)
+    let base_loss = ml.cross_entropy_loss(logits, targets)
+    for r in 0..3:
+        for c in 0..5:
+            logits[r][c] = logits[r][c] + 1000.0
+    let shifted_loss = ml.cross_entropy_loss(logits, targets)
+    let shift_err = abs_f32(shifted_loss - base_loss)
+
+    print("cross_entropy_loss_backward max_err=", max_err, "shift_err=", shift_err)
+    if max_err > 0.005 or shift_err > 0.001:
+        return 1
+    return 0
+
+fn main() -> i32:
+    if check_matmul() != 0:
+        print("FAIL: matmul_backward")
+        return 1
+    if check_rmsnorm() != 0:
+        print("FAIL: rmsnorm_backward")
+        return 1
+    if check_cross_entropy() != 0:
+        print("FAIL: cross_entropy_loss_backward")
+        return 1
+    print("ALL GRAD CHECKS PASSED")
+    return 0

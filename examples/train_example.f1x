@@ -1,0 +1,126 @@
+import ml
+
+fn abs_f32(x: f32) -> f32:
+    if x < 0.0:
+        return -x
+    return x
+
+fn main() -> i32:
+    ml.seed(42)
+
+    # XOR dataset: 4 samples, 2 features -> 2 classes (0 or 1)
+    let x = ml.zeros([4, 2])
+    x[0][0] = 0.0
+    x[0][1] = 0.0
+    x[1][0] = 0.0
+    x[1][1] = 1.0
+    x[2][0] = 1.0
+    x[2][1] = 0.0
+    x[3][0] = 1.0
+    x[3][1] = 1.0
+
+    let targets = [0, 1, 1, 0]
+
+    # 2-layer MLP: 2 -> 16 (ReLU) -> 2
+    let w1 = ml.zeros([2, 16])
+    let b1 = ml.zeros([16])
+    let w2 = ml.zeros([16, 2])
+    let b2 = ml.zeros([2])
+
+    ml.kaiming_normal(w1, 2)
+    ml.xavier_uniform(w2, 16, 2)
+
+    let dw1 = ml.grad(w1)
+    let db1 = ml.grad(b1)
+    let dw2 = ml.grad(w2)
+    let db2 = ml.grad(b2)
+
+    let max_lr: f32 = 0.05
+    let min_lr: f32 = 0.005
+    let total_steps: i64 = 300
+    let opt = ml.adamw_create(max_lr, 0.9, 0.999, 0.00000001, 0.0)
+
+    # Pre-allocated scratch buffers for backward pass (zero allocations in hot loop)
+    let d_logits = ml.zeros([4, 2])
+    let d_h = ml.zeros([4, 16])
+    let d_z1 = ml.zeros([4, 16])
+
+    let mut initial_loss: f32 = 0.0
+    let mut final_loss: f32 = 0.0
+
+    for iter in 0..total_steps:
+        let lr = ml.cosine_annealing_lr(iter, total_steps, max_lr, min_lr)
+        ml.adamw_set_lr(opt, lr)
+
+        # Forward
+        let z1 = ml.add(x @ w1, b1)
+        let h = ml.zeros([4, 16])
+        relu(z1, h)
+        let logits = ml.add(h @ w2, b2)
+
+        let loss = ml.cross_entropy_loss(logits, targets)
+        if iter == 0:
+            initial_loss = loss
+        final_loss = loss
+
+        if iter % 50 == 0 or iter == total_steps - 1:
+            print("step=", iter, "loss=", loss)
+
+        # Zero grads
+        ml.zero_grad(w1)
+        ml.zero_grad(b1)
+        ml.zero_grad(w2)
+        ml.zero_grad(b2)
+        f1ux_tensor_fill_zeros(d_logits)
+        f1ux_tensor_fill_zeros(d_h)
+        f1ux_tensor_fill_zeros(d_z1)
+
+        # Backward
+        ml.cross_entropy_loss_backward(logits, targets, d_logits)
+        ml.bias_add_backward(d_logits, db2)
+        ml.matmul_backward(h, w2, d_logits, d_h, dw2)
+        ml.relu_backward(z1, d_h, d_z1)
+        ml.bias_add_backward(d_z1, db1)
+        ml.matmul_backward(x, w1, d_z1, ml.null_tensor(), dw1)
+
+        ml.clip_grad_norm([w1, b1, w2, b2], 1.0)
+        ml.adamw_step(opt, [w1, b1, w2, b2])
+
+    ml.adamw_destroy(opt)
+
+    # Verify accuracy
+    let z1_eval = ml.add(x @ w1, b1)
+    let h_eval = ml.zeros([4, 16])
+    relu(z1_eval, h_eval)
+    let logits_eval = ml.add(h_eval @ w2, b2)
+
+    let mut correct: i64 = 0
+    for i in 0..4:
+        let p0 = logits_eval[i][0]
+        let p1 = logits_eval[i][1]
+        let mut pred: i64 = 0
+        if p1 > p0:
+            pred = 1
+        if pred == targets[i]:
+            correct += 1
+
+    print("initial_loss=", initial_loss, "final_loss=", final_loss, "accuracy_out_of_4=", correct)
+
+    # Test checkpoint save & reload
+    let saved = ml.save_safetensors("xor_ckpt.safetensors", ["w1", "b1", "w2", "b2"], [w1, b1, w2, b2])
+    if !saved:
+        print("FAIL: save_safetensors")
+        return 1
+
+    let w1_check = ml.load_safetensors("xor_ckpt.safetensors", "w1")
+    let diff = abs_f32(w1_check[0][0] - w1[0][0])
+    if diff > 0.000001:
+        print("FAIL: load_safetensors mismatch")
+        return 1
+
+    if final_loss >= initial_loss or correct != 4:
+        print("FAIL: training did not converge")
+        return 1
+
+    print("TRAIN EXAMPLE PASSED")
+    return 0

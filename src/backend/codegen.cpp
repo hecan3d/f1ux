@@ -2676,6 +2676,58 @@ private:
         add("f1ux_matmul_q4_k",        {tns, ptr, i64, i64}, tns);
         add("f1ux_matmul_q6_k",        {tns, ptr, i64, i64}, tns);
 
+        add("f1ux_tensor_grad",        {tns},             tns);
+        add("f1ux_tensor_zero_grad",   {tns},             vd);
+        add("f1ux_gelu_new",           {tns},             tns);
+        add("f1ux_matmul_backward",    {tns, tns, tns, tns, tns}, vd);
+        add("f1ux_add_backward",       {tns, tns, tns},   vd);
+        add("f1ux_bias_add_backward",  {tns, tns},        vd);
+        add("f1ux_relu_backward",      {tns, tns, tns},   vd);
+        add("f1ux_gelu_backward",      {tns, tns, tns},   vd);
+        add("f1ux_silu_backward",      {tns, tns, tns},   vd);
+        add("f1ux_softmax_backward",   {tns, tns, tns},   vd);
+        add("f1ux_rmsnorm_backward",   {tns, tns, tns, f32, tns, tns}, vd);
+        add("f1ux_embedding_backward", {tns, i64, tns},   vd);
+        add("f1ux_embedding_backward_batch", {tns, ptr, i64, tns}, vd);
+        add("f1ux_mse_loss",           {tns, tns},        f32);
+        add("f1ux_mse_loss_backward",  {tns, tns, tns},   vd);
+        add("f1ux_cross_entropy_loss", {tns, ptr, i64},   f32);
+        add("f1ux_cross_entropy_loss_backward", {tns, ptr, i64, tns}, vd);
+        add("f1ux_sgd_create",         {f32, f32},        ptr);
+        add("f1ux_sgd_step",           {ptr, ptr, i64},   vd);
+        add("f1ux_sgd_set_lr",         {ptr, f32},        vd);
+        add("f1ux_sgd_destroy",        {ptr},             vd);
+        add("f1ux_adamw_create",       {f32, f32, f32, f32, f32}, ptr);
+        add("f1ux_adamw_step",         {ptr, ptr, i64},   vd);
+        add("f1ux_adamw_set_lr",       {ptr, f32},        vd);
+        add("f1ux_adamw_destroy",      {ptr},             vd);
+        add("f1ux_clip_grad_norm",     {ptr, i64, f32},   f32);
+        add("f1ux_cosine_annealing_lr",{i64, i64, f32, f32}, f32);
+        add("f1ux_xavier_uniform",     {tns, i64, i64},   vd);
+        add("f1ux_kaiming_normal",     {tns, i64},        vd);
+        add("f1ux_save_safetensors",   {ptr, ptr, ptr, i64}, bl);
+        add("f1ux_load_safetensors_into", {ptr, ptr, tns}, bl);
+
+        add("f1ux_mmap_open",          {ptr},             ptr);
+        add("f1ux_mmap_close",         {ptr},             vd);
+        add("f1ux_mmap_data",          {ptr},             ptr);
+        add("f1ux_mmap_size",          {ptr},             i64);
+
+        add("f1ux_rms_norm_into",      {tns, tns, f32, tns}, vd);
+        add("f1ux_silu_inplace",       {tns},             vd);
+        add("f1ux_silu_mul_into",      {tns, tns, tns},   vd);
+        add("f1ux_tensor_add_inplace", {tns, tns},        vd);
+        add("f1ux_tensor_mul_inplace", {tns, tns},        vd);
+        add("f1ux_rope_inplace",       {tns, i64, f32},   vd);
+        add("f1ux_rope_neox_inplace",  {tns, i64, f32},   vd);
+        add("f1ux_softmax_rows_inplace",{tns},            vd);
+        add("f1ux_matmul_q8_0_into",   {tns, ptr, i64, i64, tns}, vd);
+        add("f1ux_matmul_q4_k_into",   {tns, ptr, i64, i64, tns}, vd);
+        add("f1ux_matmul_q6_k_into",   {tns, ptr, i64, i64, tns}, vd);
+        add("f1ux_attention_step_into",{tns, tns, tns, i64, i64, i64, i64, tns}, vd);
+        add("f1ux_ml_gpu_sync",        {},                vd);
+        add("f1ux_ml_to_cpu",          {tns},             vd);
+
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
         add("f1ux_begin_frame",        {v4},              vd);
@@ -3019,6 +3071,9 @@ private:
                     if (ns == "io") {
                         if (e.op == "read_file") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
                         else if (e.op == "list_dir") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::Str));
+                        else if (e.op == "mmap_open" || e.op == "mmap_data") e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                        else if (e.op == "mmap_size") e.inferred_type = F1uxType::make(TypeKind::I64);
+                        else if (e.op == "mmap_close") e.inferred_type = F1uxType::make(TypeKind::Void);
                         else if (e.op == "input" || e.op == "input_word" || e.op == "sha256" || e.op == "sha256_str" || e.op == "last_error") e.inferred_type = F1uxType::make(TypeKind::Str);
                         else if (e.op == "input_i32") e.inferred_type = F1uxType::make(TypeKind::I32);
                         else if (e.op == "input_i64") e.inferred_type = F1uxType::make(TypeKind::I64);
@@ -3075,22 +3130,48 @@ private:
                         return e.inferred_type;
                     }
                     if (ns == "ml") {
-                        if (e.op == "has_cuda" || e.op == "has_rocm" || e.op == "set_device") {
+                        if (e.op == "has_cuda" || e.op == "has_rocm" || e.op == "set_device" ||
+                            e.op == "save_safetensors" || e.op == "load_safetensors_into") {
                             e.inferred_type = F1uxType::make(TypeKind::Bool);
                         } else if (e.op == "device") {
                             e.inferred_type = F1uxType::make(TypeKind::Str);
                         } else if (e.op == "argmax") {
                             e.inferred_type = F1uxType::make(TypeKind::I64);
-                        } else if (e.op == "tokenizer_load") {
+                        } else if (e.op == "mse_loss" || e.op == "cross_entropy_loss" ||
+                                   e.op == "clip_grad_norm" || e.op == "cosine_annealing_lr") {
+                            e.inferred_type = F1uxType::make(TypeKind::F32);
+                        } else if (e.op == "tokenizer_load" || e.op == "sgd_create" || e.op == "adamw_create") {
                             e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
                         } else if (e.op == "tokenizer_encode") {
                             e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::I64));
                         } else if (e.op == "tokenizer_decode") {
                             e.inferred_type = F1uxType::make(TypeKind::Str);
-                        } else if (e.op == "kv_cache_update") {
+                        } else if (e.op == "kv_cache_update" || e.op == "seed" || e.op == "zero_grad" ||
+                                   e.op == "matmul_backward" || e.op == "add_backward" ||
+                                   e.op == "bias_add_backward" || e.op == "relu_backward" ||
+                                   e.op == "gelu_backward" || e.op == "silu_backward" ||
+                                   e.op == "softmax_backward" || e.op == "rmsnorm_backward" ||
+                                   e.op == "embedding_backward" || e.op == "embedding_backward_batch" ||
+                                   e.op == "mse_loss_backward" || e.op == "cross_entropy_loss_backward" ||
+                                   e.op == "sgd_step" || e.op == "sgd_set_lr" || e.op == "sgd_destroy" ||
+                                   e.op == "adamw_step" || e.op == "adamw_set_lr" || e.op == "adamw_destroy" ||
+                                   e.op == "xavier_uniform" || e.op == "kaiming_normal" ||
+                                   e.op == "rms_norm_into" || e.op == "silu_inplace" || e.op == "silu_mul_into" ||
+                                   e.op == "add_inplace" || e.op == "mul_inplace" ||
+                                   e.op == "rope_inplace" || e.op == "rope_neox_inplace" ||
+                                   e.op == "softmax_inplace" || e.op == "attention_step_into" ||
+                                   e.op == "matmul_q8_0_into" || e.op == "matmul_q4_k_into" || e.op == "matmul_q6_k_into" ||
+                                   e.op == "gpu_sync" || e.op == "to_cpu") {
                             e.inferred_type = F1uxType::make(TypeKind::Void);
+                        } else if (e.op == "grad") {
+                            e.inferred_type = (!e.args.empty() && e.args[0]->inferred_type.kind == TypeKind::Tensor)
+                                ? F1uxType::make_tensor(e.args[0]->inferred_type.tensor_dims)
+                                : F1uxType::make_tensor({});
+                        } else if (e.op == "null_tensor") {
+                            e.inferred_type = F1uxType::make_tensor({});
                         } else if (e.op == "add" || e.op == "mul" || e.op == "scale" ||
-                                   e.op == "transpose" || e.op == "silu" || e.op == "rms_norm" ||
+                                   e.op == "transpose" || e.op == "silu" || e.op == "gelu" ||
+                                   e.op == "rms_norm" ||
                                    e.op == "softmax" || e.op == "rope" || e.op == "rope_neox" || e.op == "embedding" ||
                                    e.op == "load_safetensors" || e.op == "attention_step" ||
                                    e.op == "reshape_2d" || e.op == "dequant_q8_0" ||
@@ -5076,6 +5157,10 @@ private:
                     e.str_val = "f1ux_file_exists";
                     return emit_call(e, agg_dest_off, err);
                 }
+                if (e.op == "mmap_open" || e.op == "mmap_close" || e.op == "mmap_data" || e.op == "mmap_size") {
+                    e.str_val = "f1ux_" + e.op;
+                    return emit_call(e, agg_dest_off, err);
+                }
                 if (e.op == "mkdir" || e.op == "is_dir" || e.op == "remove" ||
                     e.op == "remove_tree" || e.op == "remove_tree_in" ||
                     e.op == "copy_file" || e.op == "list_dir" || e.op == "sha256" || e.op == "sha256_str") {
@@ -5197,6 +5282,10 @@ private:
                 return true;
             }
             if (ns == "ml") {
+                if (e.op == "null_tensor" && e.args.empty()) {
+                    body_os_ << "    xor eax, eax\n";
+                    return true;
+                }
                 if (e.op == "has_cuda" && e.args.empty()) {
                     emit_abi_call("f1ux_ml_has_cuda", {}, false, F1uxType::make(TypeKind::Bool), 0);
                     return true;
@@ -5259,18 +5348,172 @@ private:
                                   false, tns_t, 0);
                     return true;
                 }
+                if ((e.op == "matmul_q8_0_into" || e.op == "matmul_q4_k_into" || e.op == "matmul_q6_k_into") && e.args.size() == 4) {
+                    const F1uxType sl_t  = F1uxType::make_slice(F1uxType::make(TypeKind::U8));
+                    const F1uxType tns_t = F1uxType::make_tensor({});
+                    const int64_t sa = alloc_stack(8, 8);
+                    const int64_t ss = alloc_stack(16, 8);
+                    const int64_t sd = alloc_stack(8, 8);
+                    const int64_t sl = alloc_stack(8, 8);
+                    const int64_t so = alloc_stack(8, 8);
+                    const int64_t sout = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], tns_t, sa, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], sl_t, ss, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], i64_t, so, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[3], tns_t, sout, err)) return false;
+                    body_os_ << "    mov rax, qword ptr [rbp - " << ss << "]\n    mov qword ptr [rbp - " << sd << "], rax\n";
+                    body_os_ << "    mov rax, qword ptr [rbp - " << (ss - 8) << "]\n    mov qword ptr [rbp - " << sl << "], rax\n";
+                    const char* fn_name = (e.op == "matmul_q8_0_into") ? "f1ux_matmul_q8_0_into"
+                                        : (e.op == "matmul_q4_k_into") ? "f1ux_matmul_q4_k_into"
+                                        : "f1ux_matmul_q6_k_into";
+                    emit_abi_call(fn_name,
+                                  {{tns_t, sa}, {ptr_t, sd}, {i64_t, sl}, {i64_t, so}, {tns_t, sout}},
+                                  false, F1uxType::make(TypeKind::Void), 0);
+                    return true;
+                }
+                if ((e.op == "embedding_backward_batch" || e.op == "cross_entropy_loss" ||
+                     e.op == "cross_entropy_loss_backward" || e.op == "sgd_step" ||
+                     e.op == "adamw_step" || e.op == "clip_grad_norm" ||
+                     e.op == "save_safetensors")) {
+                    auto unpack_seq = [&](Expr& arg, const F1uxType& elem_t, int64_t p_slot, int64_t l_slot) -> bool {
+                        const F1uxType at = arg.inferred_type;
+                        if (at.kind == TypeKind::Array) {
+                            const int64_t n = (arg.kind == Expr::Kind::ArrayLit)
+                                ? static_cast<int64_t>(arg.args.size())
+                                : at.array_len;
+                            if (n <= 0) {
+                                body_os_ << "    mov qword ptr [rbp - " << p_slot << "], 0\n";
+                                body_os_ << "    mov qword ptr [rbp - " << l_slot << "], 0\n";
+                                return true;
+                            }
+                            if (arg.kind == Expr::Kind::ArrayLit) {
+                                const int64_t esz = elem_t.size_bytes();
+                                const int64_t buf = alloc_stack(std::max<int64_t>(8, n * esz), 16);
+                                for (int64_t i = 0; i < n; ++i) {
+                                    if (!emit_store_expr_to_slot(*arg.args[static_cast<size_t>(i)], elem_t, buf - i * esz, err)) {
+                                        return false;
+                                    }
+                                }
+                                body_os_ << "    lea rax, [rbp - " << buf << "]\n";
+                            } else {
+                                if (!emit_lvalue_addr(arg, err)) return false;
+                            }
+                            body_os_ << "    mov qword ptr [rbp - " << p_slot << "], rax\n";
+                            body_os_ << "    mov qword ptr [rbp - " << l_slot << "], " << n << "\n";
+                            return true;
+                        }
+                        if (at.kind == TypeKind::Slice) {
+                            const int64_t ss = alloc_stack(16, 8);
+                            if (!emit_store_expr_to_slot(arg, at, ss, err)) return false;
+                            body_os_ << "    mov rax, qword ptr [rbp - " << ss << "]\n    mov qword ptr [rbp - " << p_slot << "], rax\n";
+                            body_os_ << "    mov rax, qword ptr [rbp - " << (ss - 8) << "]\n    mov qword ptr [rbp - " << l_slot << "], rax\n";
+                            return true;
+                        }
+                        if (at.kind == TypeKind::List) {
+                            if (!emit_expr(arg, 0, err)) return false;
+                            body_os_ << "    mov rcx, qword ptr [rax]\n    mov qword ptr [rbp - " << p_slot << "], rcx\n";
+                            body_os_ << "    mov rcx, qword ptr [rax + 8]\n    mov qword ptr [rbp - " << l_slot << "], rcx\n";
+                            return true;
+                        }
+                        err = "Expected array, slice, or list in ml." + e.op;
+                        return false;
+                    };
+
+                    const F1uxType tns_t = F1uxType::make_tensor({});
+                    const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                    const F1uxType str_t = F1uxType::make(TypeKind::Str);
+
+                    if (e.op == "cross_entropy_loss" && e.args.size() == 2) {
+                        const int64_t sl = alloc_stack(8, 8);
+                        const int64_t sp = alloc_stack(8, 8);
+                        const int64_t sn = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[0], tns_t, sl, err)) return false;
+                        if (!unpack_seq(*e.args[1], i64_t, sp, sn)) return false;
+                        emit_abi_call("f1ux_cross_entropy_loss", {{tns_t, sl}, {ptr_t, sp}, {i64_t, sn}}, false, f32_t, 0);
+                        return true;
+                    }
+                    if (e.op == "cross_entropy_loss_backward" && e.args.size() == 3) {
+                        const int64_t sl = alloc_stack(8, 8);
+                        const int64_t sp = alloc_stack(8, 8);
+                        const int64_t sn = alloc_stack(8, 8);
+                        const int64_t sd = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[0], tns_t, sl, err)) return false;
+                        if (!unpack_seq(*e.args[1], i64_t, sp, sn)) return false;
+                        if (!emit_store_expr_to_slot(*e.args[2], tns_t, sd, err)) return false;
+                        emit_abi_call("f1ux_cross_entropy_loss_backward", {{tns_t, sl}, {ptr_t, sp}, {i64_t, sn}, {tns_t, sd}}, false, F1uxType::make(TypeKind::Void), 0);
+                        return true;
+                    }
+                    if (e.op == "embedding_backward_batch" && e.args.size() == 3) {
+                        const int64_t sd = alloc_stack(8, 8);
+                        const int64_t sp = alloc_stack(8, 8);
+                        const int64_t sn = alloc_stack(8, 8);
+                        const int64_t st = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[0], tns_t, sd, err)) return false;
+                        if (!unpack_seq(*e.args[1], i64_t, sp, sn)) return false;
+                        if (!emit_store_expr_to_slot(*e.args[2], tns_t, st, err)) return false;
+                        emit_abi_call("f1ux_embedding_backward_batch", {{tns_t, sd}, {ptr_t, sp}, {i64_t, sn}, {tns_t, st}}, false, F1uxType::make(TypeKind::Void), 0);
+                        return true;
+                    }
+                    if ((e.op == "sgd_step" || e.op == "adamw_step") && e.args.size() == 2) {
+                        const int64_t so = alloc_stack(8, 8);
+                        const int64_t sp = alloc_stack(8, 8);
+                        const int64_t sn = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[0], ptr_t, so, err)) return false;
+                        if (!unpack_seq(*e.args[1], tns_t, sp, sn)) return false;
+                        emit_abi_call(e.op == "sgd_step" ? "f1ux_sgd_step" : "f1ux_adamw_step",
+                                      {{ptr_t, so}, {ptr_t, sp}, {i64_t, sn}}, false, F1uxType::make(TypeKind::Void), 0);
+                        return true;
+                    }
+                    if (e.op == "clip_grad_norm" && e.args.size() == 2) {
+                        const int64_t sp = alloc_stack(8, 8);
+                        const int64_t sn = alloc_stack(8, 8);
+                        const int64_t sm = alloc_stack(8, 8);
+                        if (!unpack_seq(*e.args[0], tns_t, sp, sn)) return false;
+                        if (!emit_store_expr_to_slot(*e.args[1], f32_t, sm, err)) return false;
+                        emit_abi_call("f1ux_clip_grad_norm", {{ptr_t, sp}, {i64_t, sn}, {f32_t, sm}}, false, f32_t, 0);
+                        return true;
+                    }
+                    if (e.op == "save_safetensors" && e.args.size() == 3) {
+                        const int64_t spath = alloc_stack(8, 8);
+                        const int64_t snames = alloc_stack(8, 8);
+                        const int64_t sn1 = alloc_stack(8, 8);
+                        const int64_t stns = alloc_stack(8, 8);
+                        const int64_t sn2 = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[0], ptr_t, spath, err)) return false;
+                        if (!unpack_seq(*e.args[1], str_t, snames, sn1)) return false;
+                        if (!unpack_seq(*e.args[2], tns_t, stns, sn2)) return false;
+                        emit_abi_call("f1ux_save_safetensors",
+                                      {{ptr_t, spath}, {ptr_t, snames}, {ptr_t, stns}, {i64_t, sn2}},
+                                      false, F1uxType::make(TypeKind::Bool), 0);
+                        return true;
+                    }
+                }
                 if (e.op == "add" || e.op == "mul" || e.op == "scale" || e.op == "transpose" ||
-                    e.op == "silu" || e.op == "rms_norm" || e.op == "softmax" ||
+                    e.op == "silu" || e.op == "gelu" || e.op == "rms_norm" || e.op == "softmax" ||
                     e.op == "rope" || e.op == "rope_neox" || e.op == "embedding" || e.op == "argmax" ||
                     e.op == "load_safetensors" || e.op == "kv_cache_update" ||
                     e.op == "attention_step" || e.op == "tokenizer_load" ||
                     e.op == "tokenizer_encode" || e.op == "tokenizer_decode" ||
-                    e.op == "reshape_2d") {
+                    e.op == "reshape_2d" || e.op == "seed" || e.op == "grad" || e.op == "zero_grad" ||
+                    e.op == "matmul_backward" || e.op == "add_backward" || e.op == "bias_add_backward" ||
+                    e.op == "relu_backward" || e.op == "gelu_backward" || e.op == "silu_backward" ||
+                    e.op == "softmax_backward" || e.op == "rmsnorm_backward" || e.op == "embedding_backward" ||
+                    e.op == "mse_loss" || e.op == "mse_loss_backward" ||
+                    e.op == "sgd_create" || e.op == "sgd_set_lr" || e.op == "sgd_destroy" ||
+                    e.op == "adamw_create" || e.op == "adamw_set_lr" || e.op == "adamw_destroy" ||
+                    e.op == "cosine_annealing_lr" || e.op == "xavier_uniform" || e.op == "kaiming_normal" ||
+                    e.op == "load_safetensors_into" ||
+                    e.op == "rms_norm_into" || e.op == "silu_inplace" || e.op == "silu_mul_into" ||
+                    e.op == "add_inplace" || e.op == "mul_inplace" ||
+                    e.op == "rope_inplace" || e.op == "rope_neox_inplace" ||
+                    e.op == "softmax_inplace" || e.op == "attention_step_into" ||
+                    e.op == "gpu_sync" || e.op == "to_cpu") {
                     if (e.op == "add") e.str_val = "f1ux_tensor_add_new";
                     else if (e.op == "mul") e.str_val = "f1ux_tensor_mul_new";
                     else if (e.op == "scale") e.str_val = "f1ux_tensor_scale_new";
                     else if (e.op == "transpose") e.str_val = "f1ux_tensor_transpose_new";
                     else if (e.op == "silu") e.str_val = "f1ux_silu_new";
+                    else if (e.op == "gelu") e.str_val = "f1ux_gelu_new";
                     else if (e.op == "rms_norm") e.str_val = "f1ux_rms_norm_new";
                     else if (e.op == "softmax") e.str_val = "f1ux_softmax_rows_new";
                     else if (e.op == "rope") e.str_val = "f1ux_rope_new";
@@ -5283,7 +5526,42 @@ private:
                     else if (e.op == "attention_step") e.str_val = "f1ux_attention_step";
                     else if (e.op == "tokenizer_load") e.str_val = "f1ux_tokenizer_load";
                     else if (e.op == "tokenizer_encode") e.str_val = "f1ux_tokenizer_encode";
-                    else e.str_val = "f1ux_tokenizer_decode";
+                    else if (e.op == "tokenizer_decode") e.str_val = "f1ux_tokenizer_decode";
+                    else if (e.op == "seed") e.str_val = "f1ux_ml_seed";
+                    else if (e.op == "grad") e.str_val = "f1ux_tensor_grad";
+                    else if (e.op == "zero_grad") e.str_val = "f1ux_tensor_zero_grad";
+                    else if (e.op == "matmul_backward") e.str_val = "f1ux_matmul_backward";
+                    else if (e.op == "add_backward") e.str_val = "f1ux_add_backward";
+                    else if (e.op == "bias_add_backward") e.str_val = "f1ux_bias_add_backward";
+                    else if (e.op == "relu_backward") e.str_val = "f1ux_relu_backward";
+                    else if (e.op == "gelu_backward") e.str_val = "f1ux_gelu_backward";
+                    else if (e.op == "silu_backward") e.str_val = "f1ux_silu_backward";
+                    else if (e.op == "softmax_backward") e.str_val = "f1ux_softmax_backward";
+                    else if (e.op == "rmsnorm_backward") e.str_val = "f1ux_rmsnorm_backward";
+                    else if (e.op == "embedding_backward") e.str_val = "f1ux_embedding_backward";
+                    else if (e.op == "mse_loss") e.str_val = "f1ux_mse_loss";
+                    else if (e.op == "mse_loss_backward") e.str_val = "f1ux_mse_loss_backward";
+                    else if (e.op == "sgd_create") e.str_val = "f1ux_sgd_create";
+                    else if (e.op == "sgd_set_lr") e.str_val = "f1ux_sgd_set_lr";
+                    else if (e.op == "sgd_destroy") e.str_val = "f1ux_sgd_destroy";
+                    else if (e.op == "adamw_create") e.str_val = "f1ux_adamw_create";
+                    else if (e.op == "adamw_set_lr") e.str_val = "f1ux_adamw_set_lr";
+                    else if (e.op == "adamw_destroy") e.str_val = "f1ux_adamw_destroy";
+                    else if (e.op == "cosine_annealing_lr") e.str_val = "f1ux_cosine_annealing_lr";
+                    else if (e.op == "xavier_uniform") e.str_val = "f1ux_xavier_uniform";
+                    else if (e.op == "kaiming_normal") e.str_val = "f1ux_kaiming_normal";
+                    else if (e.op == "rms_norm_into") e.str_val = "f1ux_rms_norm_into";
+                    else if (e.op == "silu_inplace") e.str_val = "f1ux_silu_inplace";
+                    else if (e.op == "silu_mul_into") e.str_val = "f1ux_silu_mul_into";
+                    else if (e.op == "add_inplace") e.str_val = "f1ux_tensor_add_inplace";
+                    else if (e.op == "mul_inplace") e.str_val = "f1ux_tensor_mul_inplace";
+                    else if (e.op == "rope_inplace") e.str_val = "f1ux_rope_inplace";
+                    else if (e.op == "rope_neox_inplace") e.str_val = "f1ux_rope_neox_inplace";
+                    else if (e.op == "softmax_inplace") e.str_val = "f1ux_softmax_rows_inplace";
+                    else if (e.op == "attention_step_into") e.str_val = "f1ux_attention_step_into";
+                    else if (e.op == "gpu_sync") e.str_val = "f1ux_ml_gpu_sync";
+                    else if (e.op == "to_cpu") e.str_val = "f1ux_ml_to_cpu";
+                    else e.str_val = "f1ux_load_safetensors_into";
                     return emit_call(e, agg_dest_off, err);
                 }
             }

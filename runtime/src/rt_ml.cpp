@@ -870,6 +870,8 @@ float vec_max_avx2(const float* a, int64_t n) {
 
 void dispatch_matmul_2d(const float* A, const float* B, float* C,
                         int64_t M, int64_t K, int64_t N);
+void dispatch_vec_axpy(float a, const float* x, float* y, int64_t n);
+void ml_parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn);
 
 /* ============================================================================
  * GPU Backend: Dynamic CUDA (nvcuda + cuBLAS) & ROCm (amdhip64 + rocBLAS)
@@ -943,23 +945,55 @@ extern "C" __global__ void f1ux_q8_0_matmul(
 {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane    = threadIdx.x & 31;
-    int m = blockIdx.y;
-    int n = warp_id;
-    if (m >= M || n >= N) return;
+    int m_base  = blockIdx.y * 4;
+    int n       = warp_id;
+    if (m_base >= M || n >= N) return;
 
-    const float* a_row = A + (long long)m * K;
     const unsigned char* b_row = B + (long long)n * nb * 34;
 
-    float sum = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const unsigned char* blk = b_row + b * 34;
-        unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
-        float d = f1ux_f16_to_f32(d_bits);
-        signed char q = (signed char)blk[2 + lane];
-        sum += d * a_row[b * 32 + lane] * (float)q;
+    if (m_base + 3 < M) {
+        const float* a0 = A + (long long)(m_base + 0) * K;
+        const float* a1 = A + (long long)(m_base + 1) * K;
+        const float* a2 = A + (long long)(m_base + 2) * K;
+        const float* a3 = A + (long long)(m_base + 3) * K;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char* blk = b_row + b * 34;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float d = f1ux_f16_to_f32(d_bits);
+            float w = d * (float)((signed char)blk[2 + lane]);
+            int idx = b * 32 + lane;
+            s0 += a0[idx] * w;
+            s1 += a1[idx] * w;
+            s2 += a2[idx] * w;
+            s3 += a3[idx] * w;
+        }
+        s0 = warp_reduce_sum(s0);
+        s1 = warp_reduce_sum(s1);
+        s2 = warp_reduce_sum(s2);
+        s3 = warp_reduce_sum(s3);
+        if (lane == 0) {
+            C[(long long)(m_base + 0) * N + n] = s0;
+            C[(long long)(m_base + 1) * N + n] = s1;
+            C[(long long)(m_base + 2) * N + n] = s2;
+            C[(long long)(m_base + 3) * N + n] = s3;
+        }
+        return;
     }
-    sum = warp_reduce_sum(sum);
-    if (lane == 0) C[(long long)m * N + n] = sum;
+
+    for (int m = m_base; m < M; ++m) {
+        const float* a_row = A + (long long)m * K;
+        float sum = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char* blk = b_row + b * 34;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float d = f1ux_f16_to_f32(d_bits);
+            signed char q = (signed char)blk[2 + lane];
+            sum += d * a_row[b * 32 + lane] * (float)q;
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) C[(long long)m * N + n] = sum;
+    }
 }
 
 extern "C" __global__ void f1ux_q4_k_matmul(
@@ -970,50 +1004,104 @@ extern "C" __global__ void f1ux_q4_k_matmul(
 {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane    = threadIdx.x & 31;
-    int m = blockIdx.y;
-    int n = warp_id;
-    if (m >= M || n >= N) return;
+    int m_base  = blockIdx.y * 4;
+    int n       = warp_id;
+    if (m_base >= M || n >= N) return;
 
-    const float* a_row = A + (long long)m * K;
     const unsigned char* b_row = B + (long long)n * nb * 144;
 
-    float sum = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const unsigned char* blk = b_row + b * 144;
-        unsigned short d_bits    = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
-        unsigned short dmin_bits = (unsigned short)blk[2] | ((unsigned short)blk[3] << 8);
-        float d    = f1ux_f16_to_f32(d_bits);
-        float dmin = f1ux_f16_to_f32(dmin_bits);
-        const unsigned char* scales = blk + 4;
-        const unsigned char* qs     = blk + 16;
-        const float* ap = a_row + b * 256;
-
-        int is = 0;
-        for (int j = 0; j < 256; j += 64) {
-            unsigned char sc1, m1, sc2, m2;
-            if (is < 4) {
-                sc1 = scales[is] & 63;     m1 = scales[is + 4] & 63;
-                sc2 = scales[is + 1] & 63; m2 = scales[is + 5] & 63;
-            } else {
-                sc1 = (scales[is + 4] & 0x0F) | ((scales[is - 4] >> 6) << 4);
-                m1  = (scales[is + 4] >> 4)   | ((scales[is] >> 6) << 4);
-                sc2 = (scales[is + 5] & 0x0F) | ((scales[is - 3] >> 6) << 4);
-                m2  = (scales[is + 5] >> 4)   | ((scales[is + 1] >> 6) << 4);
+    if (m_base + 3 < M) {
+        const float* a0 = A + (long long)(m_base + 0) * K;
+        const float* a1 = A + (long long)(m_base + 1) * K;
+        const float* a2 = A + (long long)(m_base + 2) * K;
+        const float* a3 = A + (long long)(m_base + 3) * K;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char* blk = b_row + b * 144;
+            unsigned short d_bits    = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            unsigned short dmin_bits = (unsigned short)blk[2] | ((unsigned short)blk[3] << 8);
+            float d    = f1ux_f16_to_f32(d_bits);
+            float dmin = f1ux_f16_to_f32(dmin_bits);
+            const unsigned char* scales = blk + 4;
+            const unsigned char* qs     = blk + 16;
+            int off = b * 256;
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                unsigned char sc1, m1, sc2, m2;
+                if (is < 4) {
+                    sc1 = scales[is] & 63;     m1 = scales[is + 4] & 63;
+                    sc2 = scales[is + 1] & 63; m2 = scales[is + 5] & 63;
+                } else {
+                    sc1 = (scales[is + 4] & 0x0F) | ((scales[is - 4] >> 6) << 4);
+                    m1  = (scales[is + 4] >> 4)   | ((scales[is] >> 6) << 4);
+                    sc2 = (scales[is + 5] & 0x0F) | ((scales[is - 3] >> 6) << 4);
+                    m2  = (scales[is + 5] >> 4)   | ((scales[is + 1] >> 6) << 4);
+                }
+                unsigned char qb = qs[(j >> 1) + lane];
+                float w1 = d * (float)sc1 * (float)(qb & 0x0F) - dmin * (float)m1;
+                float w2 = d * (float)sc2 * (float)(qb >> 4)   - dmin * (float)m2;
+                int i1 = off + j + lane;
+                int i2 = i1 + 32;
+                s0 += a0[i1] * w1 + a0[i2] * w2;
+                s1 += a1[i1] * w1 + a1[i2] * w2;
+                s2 += a2[i1] * w1 + a2[i2] * w2;
+                s3 += a3[i1] * w1 + a3[i2] * w2;
+                is += 2;
             }
-            float d1  = d * (float)sc1;
-            float dm1 = dmin * (float)m1;
-            float d2  = d * (float)sc2;
-            float dm2 = dmin * (float)m2;
-            unsigned char qb = qs[(j >> 1) + lane];
-            float av1 = ap[j + lane];
-            float av2 = ap[j + lane + 32];
-            sum += av1 * (d1 * (float)(qb & 0x0F) - dm1)
-                 + av2 * (d2 * (float)(qb >> 4)   - dm2);
-            is += 2;
         }
+        s0 = warp_reduce_sum(s0);
+        s1 = warp_reduce_sum(s1);
+        s2 = warp_reduce_sum(s2);
+        s3 = warp_reduce_sum(s3);
+        if (lane == 0) {
+            C[(long long)(m_base + 0) * N + n] = s0;
+            C[(long long)(m_base + 1) * N + n] = s1;
+            C[(long long)(m_base + 2) * N + n] = s2;
+            C[(long long)(m_base + 3) * N + n] = s3;
+        }
+        return;
     }
-    sum = warp_reduce_sum(sum);
-    if (lane == 0) C[(long long)m * N + n] = sum;
+
+    for (int m = m_base; m < M; ++m) {
+        const float* a_row = A + (long long)m * K;
+        float sum = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char* blk = b_row + b * 144;
+            unsigned short d_bits    = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            unsigned short dmin_bits = (unsigned short)blk[2] | ((unsigned short)blk[3] << 8);
+            float d    = f1ux_f16_to_f32(d_bits);
+            float dmin = f1ux_f16_to_f32(dmin_bits);
+            const unsigned char* scales = blk + 4;
+            const unsigned char* qs     = blk + 16;
+            const float* ap = a_row + b * 256;
+
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                unsigned char sc1, m1, sc2, m2;
+                if (is < 4) {
+                    sc1 = scales[is] & 63;     m1 = scales[is + 4] & 63;
+                    sc2 = scales[is + 1] & 63; m2 = scales[is + 5] & 63;
+                } else {
+                    sc1 = (scales[is + 4] & 0x0F) | ((scales[is - 4] >> 6) << 4);
+                    m1  = (scales[is + 4] >> 4)   | ((scales[is] >> 6) << 4);
+                    sc2 = (scales[is + 5] & 0x0F) | ((scales[is - 3] >> 6) << 4);
+                    m2  = (scales[is + 5] >> 4)   | ((scales[is + 1] >> 6) << 4);
+                }
+                float d1  = d * (float)sc1;
+                float dm1 = dmin * (float)m1;
+                float d2  = d * (float)sc2;
+                float dm2 = dmin * (float)m2;
+                unsigned char qb = qs[(j >> 1) + lane];
+                float av1 = ap[j + lane];
+                float av2 = ap[j + lane + 32];
+                sum += av1 * (d1 * (float)(qb & 0x0F) - dm1)
+                     + av2 * (d2 * (float)(qb >> 4)   - dm2);
+                is += 2;
+            }
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) C[(long long)m * N + n] = sum;
+    }
 }
 
 extern "C" __global__ void f1ux_q6_k_matmul(
@@ -1024,46 +1112,304 @@ extern "C" __global__ void f1ux_q6_k_matmul(
 {
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane    = threadIdx.x & 31;
-    int m = blockIdx.y;
-    int n = warp_id;
-    if (m >= M || n >= N) return;
+    int m_base  = blockIdx.y * 4;
+    int n       = warp_id;
+    if (m_base >= M || n >= N) return;
 
-    const float* a_row = A + (long long)m * K;
     const unsigned char* b_row = B + (long long)n * nb * 210;
 
-    float sum = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const unsigned char* blk = b_row + b * 210;
-        const unsigned char* ql  = blk;
-        const unsigned char* qh  = blk + 128;
-        const signed char*   sc  = (const signed char*)(blk + 192);
-        unsigned short d_bits = (unsigned short)blk[208] | ((unsigned short)blk[209] << 8);
-        float d = f1ux_f16_to_f32(d_bits);
-        const float* ap = a_row + b * 256;
-
-        float bsum = 0.0f;
+    if (m_base + 3 < M) {
+        const float* a0 = A + (long long)(m_base + 0) * K;
+        const float* a1 = A + (long long)(m_base + 1) * K;
+        const float* a2 = A + (long long)(m_base + 2) * K;
+        const float* a3 = A + (long long)(m_base + 3) * K;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         int is = lane >> 4;
-        for (int h = 0; h < 256; h += 128) {
-            const float* ap_h = ap + h;
-            unsigned char ql0 = ql[lane];
-            unsigned char ql3 = ql[lane + 32];
-            unsigned char qh0 = qh[lane];
-            int q1 = (int)((ql0 & 0xF) | (((qh0 >> 0) & 3) << 4)) - 32;
-            int q2 = (int)((ql3 & 0xF) | (((qh0 >> 2) & 3) << 4)) - 32;
-            int q3 = (int)((ql0 >> 4)  | (((qh0 >> 4) & 3) << 4)) - 32;
-            int q4 = (int)((ql3 >> 4)  | (((qh0 >> 6) & 3) << 4)) - 32;
-            bsum += ap_h[lane + 0]  * (float)sc[is + 0] * (float)q1
-                  + ap_h[lane + 32] * (float)sc[is + 2] * (float)q2
-                  + ap_h[lane + 64] * (float)sc[is + 4] * (float)q3
-                  + ap_h[lane + 96] * (float)sc[is + 6] * (float)q4;
-            ql += 64;
-            qh += 32;
-            sc += 8;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char* blk = b_row + b * 210;
+            const unsigned char* ql  = blk;
+            const unsigned char* qh  = blk + 128;
+            const signed char*   sc  = (const signed char*)(blk + 192);
+            unsigned short d_bits = (unsigned short)blk[208] | ((unsigned short)blk[209] << 8);
+            float d = f1ux_f16_to_f32(d_bits);
+            int off = b * 256;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            for (int h = 0; h < 256; h += 128) {
+                unsigned char ql0 = ql[lane];
+                unsigned char ql3 = ql[lane + 32];
+                unsigned char qh0 = qh[lane];
+                float w0 = (float)sc[is + 0] * (float)((int)((ql0 & 0xF) | (((qh0 >> 0) & 3) << 4)) - 32);
+                float w1 = (float)sc[is + 2] * (float)((int)((ql3 & 0xF) | (((qh0 >> 2) & 3) << 4)) - 32);
+                float w2 = (float)sc[is + 4] * (float)((int)((ql0 >> 4)  | (((qh0 >> 4) & 3) << 4)) - 32);
+                float w3 = (float)sc[is + 6] * (float)((int)((ql3 >> 4)  | (((qh0 >> 6) & 3) << 4)) - 32);
+                int idx = off + h + lane;
+                b0 += a0[idx] * w0 + a0[idx + 32] * w1 + a0[idx + 64] * w2 + a0[idx + 96] * w3;
+                b1 += a1[idx] * w0 + a1[idx + 32] * w1 + a1[idx + 64] * w2 + a1[idx + 96] * w3;
+                b2 += a2[idx] * w0 + a2[idx + 32] * w1 + a2[idx + 64] * w2 + a2[idx + 96] * w3;
+                b3 += a3[idx] * w0 + a3[idx + 32] * w1 + a3[idx + 64] * w2 + a3[idx + 96] * w3;
+                ql += 64; qh += 32; sc += 8;
+            }
+            s0 += d * b0; s1 += d * b1; s2 += d * b2; s3 += d * b3;
         }
-        sum += d * bsum;
+        s0 = warp_reduce_sum(s0); s1 = warp_reduce_sum(s1);
+        s2 = warp_reduce_sum(s2); s3 = warp_reduce_sum(s3);
+        if (lane == 0) {
+            C[(long long)(m_base + 0) * N + n] = s0;
+            C[(long long)(m_base + 1) * N + n] = s1;
+            C[(long long)(m_base + 2) * N + n] = s2;
+            C[(long long)(m_base + 3) * N + n] = s3;
+        }
+        return;
     }
-    sum = warp_reduce_sum(sum);
-    if (lane == 0) C[(long long)m * N + n] = sum;
+
+    for (int m = m_base; m < M; ++m) {
+        const float* a_row = A + (long long)m * K;
+        float sum = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char* blk = b_row + b * 210;
+            const unsigned char* ql  = blk;
+            const unsigned char* qh  = blk + 128;
+            const signed char*   sc  = (const signed char*)(blk + 192);
+            unsigned short d_bits = (unsigned short)blk[208] | ((unsigned short)blk[209] << 8);
+            float d = f1ux_f16_to_f32(d_bits);
+            const float* ap = a_row + b * 256;
+
+            float bsum = 0.0f;
+            int is = lane >> 4;
+            for (int h = 0; h < 256; h += 128) {
+                const float* ap_h = ap + h;
+                unsigned char ql0 = ql[lane];
+                unsigned char ql3 = ql[lane + 32];
+                unsigned char qh0 = qh[lane];
+                int q1 = (int)((ql0 & 0xF) | (((qh0 >> 0) & 3) << 4)) - 32;
+                int q2 = (int)((ql3 & 0xF) | (((qh0 >> 2) & 3) << 4)) - 32;
+                int q3 = (int)((ql0 >> 4)  | (((qh0 >> 4) & 3) << 4)) - 32;
+                int q4 = (int)((ql3 >> 4)  | (((qh0 >> 6) & 3) << 4)) - 32;
+                bsum += ap_h[lane + 0]  * (float)sc[is + 0] * (float)q1
+                      + ap_h[lane + 32] * (float)sc[is + 2] * (float)q2
+                      + ap_h[lane + 64] * (float)sc[is + 4] * (float)q3
+                      + ap_h[lane + 96] * (float)sc[is + 6] * (float)q4;
+                ql += 64;
+                qh += 32;
+                sc += 8;
+            }
+            sum += d * bsum;
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) C[(long long)m * N + n] = sum;
+    }
+}
+
+extern "C" __global__ void f1ux_cuda_rms_norm(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int rows, int cols, float eps, int has_w)
+{
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + (long long)r * cols;
+    float* orow = out + (long long)r * cols;
+
+    float ss = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = xr[c];
+        ss += v * v;
+    }
+    ss = warp_reduce_sum(ss);
+    __shared__ float s_warp[32];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (lane == 0) s_warp[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float val = (lane < nw) ? s_warp[lane] : 0.0f;
+        val = warp_reduce_sum(val);
+        if (lane == 0) s_warp[0] = rsqrtf(val / (float)cols + eps);
+    }
+    __syncthreads();
+    float inv_rms = s_warp[0];
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float w = has_w ? weight[c] : 1.0f;
+        orow[c] = xr[c] * inv_rms * w;
+    }
+}
+
+extern "C" __global__ void f1ux_cuda_add(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    long long n, long long b_mod)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float bv = (b_mod == 1) ? b[0] : b[i % b_mod];
+    out[i] = a[i] + bv;
+}
+
+extern "C" __global__ void f1ux_cuda_mul(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    long long n)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = a[i] * b[i];
+}
+
+extern "C" __global__ void f1ux_cuda_silu(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    long long n)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    out[i] = v / (1.0f + expf(-v));
+}
+
+extern "C" __global__ void f1ux_cuda_silu_mul(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    long long n)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+extern "C" __global__ void f1ux_cuda_rope(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows, int dim, int pos, float theta)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = dim >> 1;
+    int total = rows * half;
+    if (idx >= total) return;
+    int r = idx / half;
+    int i = idx - r * half;
+    float freq = powf(theta, -(2.0f * (float)i) / (float)dim);
+    float ang  = (float)pos * freq;
+    float cs = cosf(ang), sn = sinf(ang);
+    const float* in_r = x + (long long)r * dim;
+    float* out_r = out + (long long)r * dim;
+    float x0 = in_r[2 * i], x1 = in_r[2 * i + 1];
+    out_r[2 * i]     = x0 * cs - x1 * sn;
+    out_r[2 * i + 1] = x0 * sn + x1 * cs;
+}
+
+extern "C" __global__ void f1ux_cuda_rope_neox(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows, int dim, int pos, float theta)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = dim >> 1;
+    int total = rows * half;
+    if (idx >= total) return;
+    int r = idx / half;
+    int i = idx - r * half;
+    float freq = powf(theta, -(2.0f * (float)i) / (float)dim);
+    float ang  = (float)pos * freq;
+    float cs = cosf(ang), sn = sinf(ang);
+    const float* in_r = x + (long long)r * dim;
+    float* out_r = out + (long long)r * dim;
+    float x0 = in_r[i], x1 = in_r[i + half];
+    out_r[i]        = x0 * cs - x1 * sn;
+    out_r[i + half] = x0 * sn + x1 * cs;
+}
+
+extern "C" __global__ void f1ux_cuda_kv_cache_update(
+    float* __restrict__ cache,
+    const float* __restrict__ vec,
+    int pos, int kv_dim)
+{
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < kv_dim) {
+        cache[(long long)pos * kv_dim + d] = vec[d];
+    }
+}
+
+extern "C" __global__ void f1ux_cuda_attention_step(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ out,
+    int seq_len, int num_q_heads, int num_kv_heads, int head_dim, int kv_dim, float scale)
+{
+    int h = blockIdx.x;
+    if (h >= num_q_heads) return;
+    int kv_mul = num_q_heads / num_kv_heads;
+    if (kv_mul < 1) kv_mul = 1;
+    int kv_h = h / kv_mul;
+    const float* q_ptr = q + (long long)h * head_dim;
+    float* o_ptr = out + (long long)h * head_dim;
+
+    extern __shared__ float smem[];
+    float* scores = smem;
+
+    float max_s = -1e30f;
+    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+        const float* k_ptr = k_cache + (long long)t * kv_dim + (long long)kv_h * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_ptr[d] * k_ptr[d];
+        float s = dot * scale;
+        scores[t] = s;
+        if (s > max_s) max_s = s;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_down_sync(0xFFFFFFFFu, max_s, offset);
+        if (other > max_s) max_s = other;
+    }
+    __shared__ float s_warp_max[32];
+    __shared__ float s_warp_sum[32];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (lane == 0) s_warp_max[wid] = max_s;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float m = (lane < nw) ? s_warp_max[lane] : -1e30f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float other = __shfl_down_sync(0xFFFFFFFFu, m, offset);
+            if (other > m) m = other;
+        }
+        if (lane == 0) s_warp_max[0] = m;
+    }
+    __syncthreads();
+    float global_max = s_warp_max[0];
+
+    float lsum = 0.0f;
+    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+        float e = expf(scores[t] - global_max);
+        scores[t] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce_sum(lsum);
+    if (lane == 0) s_warp_sum[wid] = lsum;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float s = (lane < nw) ? s_warp_sum[lane] : 0.0f;
+        s = warp_reduce_sum(s);
+        if (lane == 0) s_warp_sum[0] = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    }
+    __syncthreads();
+    float inv_sum = s_warp_sum[0];
+
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int t = 0; t < seq_len; ++t) {
+            float w = scores[t] * inv_sum;
+            acc += w * v_cache[(long long)t * kv_dim + (long long)kv_h * head_dim + d];
+        }
+        o_ptr[d] = acc;
+    }
 }
 )CUDA";
 
@@ -1086,15 +1432,26 @@ struct CudaBackend {
     bool initialized    = false;
     bool available      = false;
     bool quant_ready    = false;
+    bool ops_ready      = false;
     DynLib cuda_lib     = nullptr;
     DynLib blas_lib     = nullptr;
     DynLib nvrtc_lib    = nullptr;
     void*  ctx          = nullptr;
+    void*  stream       = nullptr;
     void*  cublas_h     = nullptr;
     void*  cu_mod       = nullptr;
     void*  fn_q8_0      = nullptr;
     void*  fn_q4_k      = nullptr;
     void*  fn_q6_k      = nullptr;
+    void*  fn_rms_norm  = nullptr;
+    void*  fn_add       = nullptr;
+    void*  fn_mul       = nullptr;
+    void*  fn_silu      = nullptr;
+    void*  fn_silu_mul  = nullptr;
+    void*  fn_rope      = nullptr;
+    void*  fn_rope_neox = nullptr;
+    void*  fn_kv_update = nullptr;
+    void*  fn_attn_step = nullptr;
 
     uint64_t d_scratch_a     = 0;
     size_t   d_scratch_a_cap = 0;
@@ -1107,9 +1464,12 @@ struct CudaBackend {
     int (*cuDeviceGet)(int*, int) = nullptr;
     int (*cuCtxCreate_v2)(void**, unsigned int, int) = nullptr;
     int (*cuCtxSynchronize)(void) = nullptr;
+    int (*cuStreamCreate)(void**, unsigned int) = nullptr;
+    int (*cuStreamSynchronize)(void*) = nullptr;
     int (*cuMemAlloc_v2)(uint64_t*, size_t) = nullptr;
     int (*cuMemFree_v2)(uint64_t) = nullptr;
     int (*cuMemcpyHtoD_v2)(uint64_t, const void*, size_t) = nullptr;
+    int (*cuMemcpyHtoDAsync_v2)(uint64_t, const void*, size_t, void*) = nullptr;
     int (*cuMemcpyDtoH_v2)(void*, uint64_t, size_t) = nullptr;
     int (*cuModuleLoadData)(void**, const void*) = nullptr;
     int (*cuModuleGetFunction)(void**, void*, const char*) = nullptr;
@@ -1182,6 +1542,18 @@ struct CudaBackend {
         if (cuModuleGetFunction(&fn_q4_k, cu_mod, "f1ux_q4_k_matmul") != 0) return;
         if (cuModuleGetFunction(&fn_q6_k, cu_mod, "f1ux_q6_k_matmul") != 0) return;
         quant_ready = true;
+
+        if (cuModuleGetFunction(&fn_rms_norm,  cu_mod, "f1ux_cuda_rms_norm") == 0 &&
+            cuModuleGetFunction(&fn_add,       cu_mod, "f1ux_cuda_add") == 0 &&
+            cuModuleGetFunction(&fn_mul,       cu_mod, "f1ux_cuda_mul") == 0 &&
+            cuModuleGetFunction(&fn_silu,      cu_mod, "f1ux_cuda_silu") == 0 &&
+            cuModuleGetFunction(&fn_silu_mul,  cu_mod, "f1ux_cuda_silu_mul") == 0 &&
+            cuModuleGetFunction(&fn_rope,      cu_mod, "f1ux_cuda_rope") == 0 &&
+            cuModuleGetFunction(&fn_rope_neox, cu_mod, "f1ux_cuda_rope_neox") == 0 &&
+            cuModuleGetFunction(&fn_kv_update, cu_mod, "f1ux_cuda_kv_cache_update") == 0 &&
+            cuModuleGetFunction(&fn_attn_step, cu_mod, "f1ux_cuda_attention_step") == 0) {
+            ops_ready = true;
+        }
     }
 
     void init_once() {
@@ -1213,7 +1585,10 @@ struct CudaBackend {
         cuMemAlloc_v2    = reinterpret_cast<decltype(cuMemAlloc_v2)>(dyn_sym(cuda_lib, "cuMemAlloc_v2"));
         cuMemFree_v2     = reinterpret_cast<decltype(cuMemFree_v2)>(dyn_sym(cuda_lib, "cuMemFree_v2"));
         cuMemcpyHtoD_v2  = reinterpret_cast<decltype(cuMemcpyHtoD_v2)>(dyn_sym(cuda_lib, "cuMemcpyHtoD_v2"));
+        cuMemcpyHtoDAsync_v2 = reinterpret_cast<decltype(cuMemcpyHtoDAsync_v2)>(dyn_sym(cuda_lib, "cuMemcpyHtoDAsync_v2"));
         cuMemcpyDtoH_v2  = reinterpret_cast<decltype(cuMemcpyDtoH_v2)>(dyn_sym(cuda_lib, "cuMemcpyDtoH_v2"));
+        cuStreamCreate   = reinterpret_cast<decltype(cuStreamCreate)>(dyn_sym(cuda_lib, "cuStreamCreate"));
+        cuStreamSynchronize = reinterpret_cast<decltype(cuStreamSynchronize)>(dyn_sym(cuda_lib, "cuStreamSynchronize"));
         cublasCreate_v2  = reinterpret_cast<decltype(cublasCreate_v2)>(dyn_sym(blas_lib, "cublasCreate_v2"));
         cublasSgemm_v2   = reinterpret_cast<decltype(cublasSgemm_v2)>(dyn_sym(blas_lib, "cublasSgemm_v2"));
         cublasGemmEx     = reinterpret_cast<decltype(cublasGemmEx)>(dyn_sym(blas_lib, "cublasGemmEx"));
@@ -1229,9 +1604,57 @@ struct CudaBackend {
         int dev = 0;
         if (cuDeviceGet(&dev, 0) != 0) return;
         if (cuCtxCreate_v2(&ctx, 0, dev) != 0) return;
+        if (cuStreamCreate) cuStreamCreate(&stream, 0);
         if (cublasCreate_v2(&cublas_h) != 0) return;
         available = true;
         init_quant_kernels();
+    }
+
+    uint64_t ensure_gpu_tensor_locked(F1uxTensor* t, bool upload_if_needed) {
+        if (!t || t->numel <= 0) return 0;
+        const size_t bytes = static_cast<size_t>(t->numel) * sizeof(float);
+        if (t->gpu_ptr == 0) {
+            if (cuMemAlloc_v2(&t->gpu_ptr, bytes) != 0) {
+                t->gpu_ptr = 0;
+                return 0;
+            }
+            t->gpu_state = 0;
+        }
+        if (upload_if_needed && t->gpu_state == 0) {
+            const int rc = cuMemcpyHtoDAsync_v2
+                ? cuMemcpyHtoDAsync_v2(t->gpu_ptr, t->data, bytes, stream)
+                : cuMemcpyHtoD_v2(t->gpu_ptr, t->data, bytes);
+            if (rc != 0) return 0;
+            t->gpu_state = 2;
+        }
+        return t->gpu_ptr;
+    }
+
+    void sync_to_cpu(F1uxTensor* t) {
+        if (!t || t->gpu_ptr == 0 || t->gpu_state != 1) return;
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        if (!available || t->gpu_ptr == 0 || t->gpu_state != 1) return;
+        const size_t bytes = static_cast<size_t>(t->numel) * sizeof(float);
+        if (cuMemcpyDtoH_v2(t->data, t->gpu_ptr, bytes) == 0) {
+            t->gpu_state = 2;
+        }
+    }
+
+    void free_gpu_tensor(F1uxTensor* t) {
+        if (!t || t->gpu_ptr == 0) return;
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        if (available && t->gpu_ptr != 0 && cuMemFree_v2) {
+            cuMemFree_v2(t->gpu_ptr);
+        }
+        t->gpu_ptr = 0;
+        t->gpu_state = 0;
+    }
+
+    void sync_stream() {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        if (!available) return;
+        if (cuStreamSynchronize && stream) cuStreamSynchronize(stream);
+        else if (cuCtxSynchronize) cuCtxSynchronize();
     }
 
     bool ensure_scratch(size_t szA, size_t szC) {
@@ -1289,9 +1712,8 @@ struct CudaBackend {
                     const unsigned int warps_per_block = 4;
                     const unsigned int block_x = warps_per_block * 32;
                     const unsigned int grid_x  = static_cast<unsigned int>((N + warps_per_block - 1) / warps_per_block);
-                    const unsigned int grid_y  = static_cast<unsigned int>(M);
-                    if (cuLaunchKernel(kfn, grid_x, grid_y, 1, block_x, 1, 1, 0, nullptr, params, nullptr) == 0 &&
-                        cuCtxSynchronize() == 0 &&
+                    const unsigned int grid_y  = static_cast<unsigned int>((M + 3) / 4);
+                    if (cuLaunchKernel(kfn, grid_x, grid_y, 1, block_x, 1, 1, 0, stream, params, nullptr) == 0 &&
                         cuMemcpyDtoH_v2(C, d_scratch_c, szC) == 0) {
                         return true;
                     }
@@ -1349,6 +1771,179 @@ struct CudaBackend {
             }
         }
         return false;
+    }
+
+    bool matmul_quant_resident(int quant_type, const F1uxTensor* a, const void* b_data, size_t b_bytes,
+                               F1uxTensor* out, int64_t M, int64_t K, int64_t N, int64_t nb) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !quant_ready) return false;
+        void* kfn = (quant_type == 0) ? fn_q8_0 : ((quant_type == 1) ? fn_q4_k : fn_q6_k);
+        const uint64_t dB = get_or_upload_raw(b_data, b_bytes);
+        const uint64_t dA = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(a), true);
+        const uint64_t dC = ensure_gpu_tensor_locked(out, false);
+        if (!kfn || !dB || !dA || !dC) return false;
+
+        int m_i = static_cast<int>(M), k_i = static_cast<int>(K),
+            n_i = static_cast<int>(N), nb_i = static_cast<int>(nb);
+        uint64_t dA_arg = dA, dB_arg = dB, dC_arg = dC;
+        void* params[] = {&dA_arg, &dB_arg, &dC_arg, &m_i, &k_i, &n_i, &nb_i};
+        const unsigned int warps_per_block = 4;
+        const unsigned int block_x = warps_per_block * 32;
+        const unsigned int grid_x  = static_cast<unsigned int>((N + warps_per_block - 1) / warps_per_block);
+        const unsigned int grid_y  = static_cast<unsigned int>((M + 3) / 4);
+        if (cuLaunchKernel(kfn, grid_x, grid_y, 1, block_x, 1, 1, 0, stream, params, nullptr) != 0) {
+            return false;
+        }
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_rms_norm(const F1uxTensor* x, const F1uxTensor* w, F1uxTensor* out,
+                         int64_t rows, int64_t cols, float eps) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t dx = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(x), true);
+        uint64_t dw = w ? ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(w), true) : 0;
+        uint64_t do_ = ensure_gpu_tensor_locked(out, false);
+        if (!dx || !do_) return false;
+        int r_i = static_cast<int>(rows), c_i = static_cast<int>(cols), hw = w ? 1 : 0;
+        void* params[] = {&dx, &dw, &do_, &r_i, &c_i, &eps, &hw};
+        const unsigned int bx = (cols >= 256) ? 256u : ((cols >= 128) ? 128u : 64u);
+        if (cuLaunchKernel(fn_rms_norm, static_cast<unsigned int>(rows), 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) {
+            return false;
+        }
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_add(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out, int64_t b_mod) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t da = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(a), true);
+        uint64_t db = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(b), true);
+        uint64_t do_ = (out == a) ? da : ensure_gpu_tensor_locked(out, false);
+        if (!da || !db || !do_) return false;
+        long long n_ll = a->numel, bm_ll = b_mod;
+        void* params[] = {&da, &db, &do_, &n_ll, &bm_ll};
+        const unsigned int bx = 256u;
+        const unsigned int gx = static_cast<unsigned int>((a->numel + bx - 1) / bx);
+        if (cuLaunchKernel(fn_add, gx, 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) return false;
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_mul(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t da = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(a), true);
+        uint64_t db = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(b), true);
+        uint64_t do_ = (out == a) ? da : ensure_gpu_tensor_locked(out, false);
+        if (!da || !db || !do_) return false;
+        long long n_ll = a->numel;
+        void* params[] = {&da, &db, &do_, &n_ll};
+        const unsigned int bx = 256u;
+        const unsigned int gx = static_cast<unsigned int>((a->numel + bx - 1) / bx);
+        if (cuLaunchKernel(fn_mul, gx, 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) return false;
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_silu(const F1uxTensor* x, F1uxTensor* out) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t dx = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(x), true);
+        uint64_t do_ = (out == x) ? dx : ensure_gpu_tensor_locked(out, false);
+        if (!dx || !do_) return false;
+        long long n_ll = x->numel;
+        void* params[] = {&dx, &do_, &n_ll};
+        const unsigned int bx = 256u;
+        const unsigned int gx = static_cast<unsigned int>((x->numel + bx - 1) / bx);
+        if (cuLaunchKernel(fn_silu, gx, 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) return false;
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_silu_mul(const F1uxTensor* gate, const F1uxTensor* up, F1uxTensor* out) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t dg = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(gate), true);
+        uint64_t du = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(up), true);
+        uint64_t do_ = ensure_gpu_tensor_locked(out, false);
+        if (!dg || !du || !do_) return false;
+        long long n_ll = gate->numel;
+        void* params[] = {&dg, &du, &do_, &n_ll};
+        const unsigned int bx = 256u;
+        const unsigned int gx = static_cast<unsigned int>((gate->numel + bx - 1) / bx);
+        if (cuLaunchKernel(fn_silu_mul, gx, 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) return false;
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_rope(const F1uxTensor* x, F1uxTensor* out, int64_t rows, int64_t dim, int64_t pos, float theta, bool neox) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t dx = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(x), true);
+        uint64_t do_ = (out == x) ? dx : ensure_gpu_tensor_locked(out, false);
+        if (!dx || !do_) return false;
+        int r_i = static_cast<int>(rows), d_i = static_cast<int>(dim), p_i = static_cast<int>(pos);
+        float th = (theta > 0.0f) ? theta : 10000.0f;
+        void* params[] = {&dx, &do_, &r_i, &d_i, &p_i, &th};
+        const int64_t total = rows * (dim / 2);
+        if (total <= 0) { out->gpu_state = 1; return true; }
+        const unsigned int bx = 256u;
+        const unsigned int gx = static_cast<unsigned int>((total + bx - 1) / bx);
+        void* kfn = neox ? fn_rope_neox : fn_rope;
+        if (cuLaunchKernel(kfn, gx, 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) return false;
+        out->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_kv_cache_update(F1uxTensor* cache, int64_t pos, const F1uxTensor* vec, int64_t kv_dim) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        uint64_t dc = ensure_gpu_tensor_locked(cache, cache->gpu_ptr == 0);
+        uint64_t dv = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(vec), true);
+        if (!dc || !dv) return false;
+        int p_i = static_cast<int>(pos), kd_i = static_cast<int>(kv_dim);
+        void* params[] = {&dc, &dv, &p_i, &kd_i};
+        const unsigned int bx = 256u;
+        const unsigned int gx = static_cast<unsigned int>((kv_dim + bx - 1) / bx);
+        if (cuLaunchKernel(fn_kv_update, gx, 1, 1, bx, 1, 1, 0, stream, params, nullptr) != 0) return false;
+        cache->gpu_state = 1;
+        return true;
+    }
+
+    bool launch_attention_step(const F1uxTensor* q, const F1uxTensor* k_cache, const F1uxTensor* v_cache,
+                               F1uxTensor* out, int64_t seq_len, int64_t num_q_heads,
+                               int64_t num_kv_heads, int64_t head_dim, int64_t kv_dim, float scale) {
+        std::lock_guard<std::mutex> lk(g_gpu_mutex);
+        init_once();
+        if (!available || !ops_ready) return false;
+        if (seq_len * sizeof(float) > 48u * 1024u) return false; /* shared mem limit fallback */
+        uint64_t dq = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(q), true);
+        uint64_t dk = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(k_cache), true);
+        uint64_t dv = ensure_gpu_tensor_locked(const_cast<F1uxTensor*>(v_cache), true);
+        uint64_t do_ = ensure_gpu_tensor_locked(out, false);
+        if (!dq || !dk || !dv || !do_) return false;
+        int sl_i = static_cast<int>(seq_len), nqh_i = static_cast<int>(num_q_heads),
+            nkvh_i = static_cast<int>(num_kv_heads), hd_i = static_cast<int>(head_dim), kd_i = static_cast<int>(kv_dim);
+        void* params[] = {&dq, &dk, &dv, &do_, &sl_i, &nqh_i, &nkvh_i, &hd_i, &kd_i, &scale};
+        const unsigned int bx = 128u;
+        const unsigned int smem = static_cast<unsigned int>(seq_len * sizeof(float));
+        if (cuLaunchKernel(fn_attn_step, static_cast<unsigned int>(num_q_heads), 1, 1,
+                           bx, 1, 1, smem, stream, params, nullptr) != 0) {
+            return false;
+        }
+        out->gpu_state = 1;
+        return true;
     }
 
     bool matmul_2d(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
@@ -1597,7 +2192,7 @@ float dispatch_vec_max(const float* a, int64_t n) {
 
 extern "C" {
 
-F1uxTensor* f1ux_tensor_create(int64_t ndim, const int64_t* shape) {
+static F1uxTensor* tensor_create_uninit(int64_t ndim, const int64_t* shape) {
     int64_t norm_shape[F1UX_TENSOR_MAX_DIMS];
     int64_t norm_strides[F1UX_TENSOR_MAX_DIMS];
     int64_t numel = 0;
@@ -1617,15 +2212,27 @@ F1uxTensor* f1ux_tensor_create(int64_t ndim, const int64_t* shape) {
         std::free(tensor);
         return nullptr;
     }
-    std::memset(buffer, 0, bytes);
 
     tensor->data      = buffer;
     tensor->ndim      = ndim;
     tensor->numel     = numel;
     tensor->dtype     = F1UX_DTYPE_F32;
     tensor->owns_data = 1;
+    tensor->grad      = nullptr;
+    tensor->gpu_ptr   = 0;
+    tensor->gpu_state = 0;
+    tensor->_pad_gpu  = 0;
     std::memcpy(tensor->shape,   norm_shape,   sizeof(norm_shape));
     std::memcpy(tensor->strides, norm_strides, sizeof(norm_strides));
+    return tensor;
+}
+
+F1uxTensor* f1ux_tensor_create(int64_t ndim, const int64_t* shape) {
+    F1uxTensor* tensor = tensor_create_uninit(ndim, shape);
+    if (!tensor) {
+        return nullptr;
+    }
+    std::memset(tensor->data, 0, static_cast<size_t>(tensor->numel) * sizeof(float));
     return tensor;
 }
 
@@ -1659,6 +2266,10 @@ F1uxTensor* f1ux_tensor_create_arena(F1uxArena* arena, int64_t ndim, const int64
     tensor->numel     = numel;
     tensor->dtype     = F1UX_DTYPE_F32;
     tensor->owns_data = 0;
+    tensor->grad      = nullptr;
+    tensor->gpu_ptr   = 0;
+    tensor->gpu_state = 0;
+    tensor->_pad_gpu  = 0;
     std::memcpy(tensor->shape,   norm_shape,   sizeof(norm_shape));
     std::memcpy(tensor->strides, norm_strides, sizeof(norm_strides));
     return tensor;
@@ -1700,6 +2311,13 @@ void f1ux_tensor_destroy(F1uxTensor* tensor) {
     if (!tensor) {
         return;
     }
+    if (tensor->gpu_ptr != 0) {
+        g_cuda.free_gpu_tensor(tensor);
+    }
+    if (tensor->grad) {
+        f1ux_tensor_destroy(tensor->grad);
+        tensor->grad = nullptr;
+    }
     if (tensor->owns_data != 0) {
         f1ux_aligned_free(tensor->data);
         tensor->data = nullptr;
@@ -1732,6 +2350,7 @@ void f1ux_tensor_fill_zeros(F1uxTensor* tensor) {
     if (!is_valid_f32_tensor(tensor)) {
         return;
     }
+    tensor->gpu_state = 0;
     std::memset(tensor->data, 0, static_cast<size_t>(tensor->numel) * sizeof(float));
 }
 
@@ -1739,6 +2358,7 @@ void f1ux_tensor_fill_randn(F1uxTensor* tensor) {
     if (!is_valid_f32_tensor(tensor)) {
         return;
     }
+    tensor->gpu_state = 0;
 
     constexpr double kTwoPi = 6.283185307179586476925286766559;
     std::lock_guard<std::mutex> lock(g_rng_mutex);
@@ -1964,6 +2584,8 @@ float f1ux_tensor_dot(const F1uxTensor* a, const F1uxTensor* b) {
     if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b) || a->numel != b->numel) {
         return 0.0f;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
     return dispatch_vec_dot(a->data, b->data, a->numel);
 }
 
@@ -1971,6 +2593,7 @@ float f1ux_tensor_sum(const F1uxTensor* tensor) {
     if (!is_valid_f32_tensor(tensor)) {
         return 0.0f;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
     return dispatch_vec_sum(tensor->data, tensor->numel);
 }
 
@@ -1978,6 +2601,7 @@ float f1ux_tensor_get(const F1uxTensor* tensor, int64_t index) {
     if (!is_valid_f32_tensor(tensor) || index < 0 || index >= tensor->numel) {
         return 0.0f;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
     return tensor->data[index];
 }
 
@@ -1985,7 +2609,9 @@ void f1ux_tensor_set(F1uxTensor* tensor, int64_t index, float value) {
     if (!is_valid_f32_tensor(tensor) || index < 0 || index >= tensor->numel) {
         return;
     }
+    g_cuda.sync_to_cpu(tensor);
     tensor->data[index] = value;
+    tensor->gpu_state = 0;
 }
 
 float f1ux_tensor_get_2d(const F1uxTensor* tensor, int64_t row, int64_t col) {
@@ -1995,6 +2621,7 @@ float f1ux_tensor_get_2d(const F1uxTensor* tensor, int64_t row, int64_t col) {
     if (row < 0 || row >= tensor->shape[0] || col < 0 || col >= tensor->shape[1]) {
         return 0.0f;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
     return tensor->data[row * tensor->strides[0] + col * tensor->strides[1]];
 }
 
@@ -2005,7 +2632,9 @@ void f1ux_tensor_set_2d(F1uxTensor* tensor, int64_t row, int64_t col, float valu
     if (row < 0 || row >= tensor->shape[0] || col < 0 || col >= tensor->shape[1]) {
         return;
     }
+    g_cuda.sync_to_cpu(tensor);
     tensor->data[row * tensor->strides[0] + col * tensor->strides[1]] = value;
+    tensor->gpu_state = 0;
 }
 
 void f1ux_tensor_print(const F1uxTensor* tensor) {
@@ -2013,6 +2642,7 @@ void f1ux_tensor_print(const F1uxTensor* tensor) {
         std::printf("Tensor(null)\n");
         return;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
 
     const char* simd_name = "scalar";
     const int tier = get_simd_tier();
@@ -2092,54 +2722,167 @@ F1uxStr f1ux_ml_device(void) {
  * Transformer / LLM primitives & .safetensors loader
  * ============================================================================ */
 
+static void rope_compute_tables(int64_t half, int64_t dim, int64_t pos, float theta,
+                                float* cos_buf, float* sin_buf) {
+    const double base = (theta > 0.0f) ? static_cast<double>(theta) : 10000.0;
+    const double inv_step = std::pow(base, -2.0 / static_cast<double>(dim));
+    double freq = 1.0;
+    for (int64_t i = 0; i < half; ++i) {
+        const double ang = static_cast<double>(pos) * freq;
+        cos_buf[i] = static_cast<float>(std::cos(ang));
+        sin_buf[i] = static_cast<float>(std::sin(ang));
+        freq *= inv_step;
+    }
+}
+
+static void rope_apply_cpu(const float* in_data, float* out_data,
+                           int64_t rows, int64_t dim, int64_t pos, float theta, bool neox) {
+    const int64_t half = dim / 2;
+    float stack_cos[256];
+    float stack_sin[256];
+    std::vector<float> heap_cos;
+    std::vector<float> heap_sin;
+    float* cos_buf = stack_cos;
+    float* sin_buf = stack_sin;
+    if (half > 256) {
+        heap_cos.resize(static_cast<size_t>(half));
+        heap_sin.resize(static_cast<size_t>(half));
+        cos_buf = heap_cos.data();
+        sin_buf = heap_sin.data();
+    }
+    rope_compute_tables(half, dim, pos, theta, cos_buf, sin_buf);
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* in_r  = in_data + r * dim;
+        float*       out_r = out_data + r * dim;
+        if (!neox) {
+            for (int64_t i = 0; i < half; ++i) {
+                const float cs = cos_buf[i];
+                const float sn = sin_buf[i];
+                const float x0 = in_r[2 * i];
+                const float x1 = in_r[2 * i + 1];
+                out_r[2 * i]     = x0 * cs - x1 * sn;
+                out_r[2 * i + 1] = x0 * sn + x1 * cs;
+            }
+        } else {
+            for (int64_t i = 0; i < half; ++i) {
+                const float cs = cos_buf[i];
+                const float sn = sin_buf[i];
+                const float x0 = in_r[i];
+                const float x1 = in_r[i + half];
+                out_r[i]        = x0 * cs - x1 * sn;
+                out_r[i + half] = x0 * sn + x1 * cs;
+            }
+        }
+        if ((dim & 1) != 0 && out_r != in_r) {
+            out_r[dim - 1] = in_r[dim - 1];
+        }
+    }
+}
+
+void f1ux_tensor_add_inplace(F1uxTensor* a, const F1uxTensor* b) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b)) return;
+    int64_t b_mod = 0;
+    if (a->numel == b->numel) b_mod = a->numel;
+    else if (b->numel == 1) b_mod = 1;
+    else if (a->ndim == 2 && b->numel == a->shape[1]) b_mod = b->numel;
+    else return;
+
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_add(a, b, a, b_mod)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(a);
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
+    if (a->numel == b->numel) {
+        dispatch_vec_add(a->data, b->data, a->data, a->numel);
+    } else if (b->numel == 1) {
+        dispatch_vec_add_scalar(a->data, b->data[0], a->data, a->numel);
+    } else {
+        const int64_t rows = a->shape[0], cols = a->shape[1];
+        for (int64_t r = 0; r < rows; ++r) {
+            dispatch_vec_add(a->data + r * cols, b->data, a->data + r * cols, cols);
+        }
+    }
+    a->gpu_state = 0;
+}
+
 F1uxTensor* f1ux_tensor_add_new(const F1uxTensor* a, const F1uxTensor* b) {
     if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    int64_t b_mod = 0;
+    if (a->numel == b->numel) b_mod = a->numel;
+    else if (b->numel == 1) b_mod = 1;
+    else if (a->ndim == 2 && b->numel == a->shape[1]) b_mod = b->numel;
+    else return nullptr;
+
+    F1uxTensor* out = tensor_create_uninit(a->ndim, a->shape);
     if (!out) return nullptr;
-    if (a->numel == b->numel) {
-        dispatch_vec_add(a->data, b->data, out->data, a->numel);
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_add(a, b, out, b_mod)) {
         return out;
     }
-    /* Row broadcast: [M, N] + [1, N] or [M, N] + [N] */
-    if (a->ndim == 2 && (b->numel == a->shape[1])) {
-        const int64_t rows = a->shape[0];
-        const int64_t cols = a->shape[1];
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
+    if (a->numel == b->numel) {
+        dispatch_vec_add(a->data, b->data, out->data, a->numel);
+    } else if (b->numel == 1) {
+        dispatch_vec_add_scalar(a->data, b->data[0], out->data, a->numel);
+    } else {
+        const int64_t rows = a->shape[0], cols = a->shape[1];
         for (int64_t r = 0; r < rows; ++r) {
             dispatch_vec_add(a->data + r * cols, b->data, out->data + r * cols, cols);
         }
-        return out;
     }
-    f1ux_tensor_destroy(out);
-    return nullptr;
+    return out;
+}
+
+void f1ux_tensor_mul_inplace(F1uxTensor* a, const F1uxTensor* b) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b)) return;
+    if (a->numel == b->numel &&
+        g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_mul(a, b, a)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(a);
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
+    if (a->numel == b->numel) {
+        for (int64_t i = 0; i < a->numel; ++i) a->data[i] *= b->data[i];
+    } else if (a->ndim == 2 && b->numel == a->shape[1]) {
+        const int64_t rows = a->shape[0], cols = a->shape[1];
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c)
+                a->data[r * cols + c] *= b->data[c];
+    }
+    a->gpu_state = 0;
 }
 
 F1uxTensor* f1ux_tensor_mul_new(const F1uxTensor* a, const F1uxTensor* b) {
     if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (a->numel != b->numel && !(a->ndim == 2 && b->numel == a->shape[1])) return nullptr;
+    F1uxTensor* out = tensor_create_uninit(a->ndim, a->shape);
     if (!out) return nullptr;
+    if (a->numel == b->numel &&
+        g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_mul(a, b, out)) {
+        return out;
+    }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
     if (a->numel == b->numel) {
-        for (int64_t i = 0; i < a->numel; ++i) {
-            out->data[i] = a->data[i] * b->data[i];
-        }
-        return out;
-    }
-    if (a->ndim == 2 && b->numel == a->shape[1]) {
-        const int64_t rows = a->shape[0];
-        const int64_t cols = a->shape[1];
-        for (int64_t r = 0; r < rows; ++r) {
-            for (int64_t c = 0; c < cols; ++c) {
+        for (int64_t i = 0; i < a->numel; ++i) out->data[i] = a->data[i] * b->data[i];
+    } else {
+        const int64_t rows = a->shape[0], cols = a->shape[1];
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c)
                 out->data[r * cols + c] = a->data[r * cols + c] * b->data[c];
-            }
-        }
-        return out;
     }
-    f1ux_tensor_destroy(out);
-    return nullptr;
+    return out;
 }
 
 F1uxTensor* f1ux_tensor_scale_new(const F1uxTensor* a, float scale) {
     if (!is_valid_f32_tensor(a)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
+    F1uxTensor* out = tensor_create_uninit(a->ndim, a->shape);
     if (!out) return nullptr;
     dispatch_vec_scale(a->data, scale, out->data, a->numel);
     return out;
@@ -2147,9 +2890,11 @@ F1uxTensor* f1ux_tensor_scale_new(const F1uxTensor* a, float scale) {
 
 F1uxTensor* f1ux_tensor_transpose_new(const F1uxTensor* a) {
     if (!is_valid_f32_tensor(a) || a->ndim != 2) return nullptr;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     const int64_t M = a->shape[0];
     const int64_t N = a->shape[1];
-    F1uxTensor* out = f1ux_tensor_create_2d(N, M);
+    const int64_t shape[2] = {N, M};
+    F1uxTensor* out = tensor_create_uninit(2, shape);
     if (!out) return nullptr;
     for (int64_t r = 0; r < M; ++r) {
         for (int64_t c = 0; c < N; ++c) {
@@ -2159,10 +2904,45 @@ F1uxTensor* f1ux_tensor_transpose_new(const F1uxTensor* a) {
     return out;
 }
 
+void f1ux_silu_inplace(F1uxTensor* x) {
+    if (!is_valid_f32_tensor(x)) return;
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_silu(x, x)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(x);
+    for (int64_t i = 0; i < x->numel; ++i) {
+        const float v = x->data[i];
+        x->data[i] = v / (1.0f + std::exp(-v));
+    }
+    x->gpu_state = 0;
+}
+
+void f1ux_silu_mul_into(const F1uxTensor* gate, const F1uxTensor* up, F1uxTensor* out) {
+    if (!is_valid_f32_tensor(gate) || !is_valid_f32_tensor(up) || !is_valid_f32_tensor(out)) return;
+    if (!shapes_equal(gate, up) || !shapes_equal(gate, out)) return;
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_silu_mul(gate, up, out)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(gate));
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(up));
+    for (int64_t i = 0; i < gate->numel; ++i) {
+        const float g = gate->data[i];
+        out->data[i] = (g / (1.0f + std::exp(-g))) * up->data[i];
+    }
+    out->gpu_state = 0;
+}
+
 F1uxTensor* f1ux_silu_new(const F1uxTensor* a) {
     if (!is_valid_f32_tensor(a)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    F1uxTensor* out = tensor_create_uninit(a->ndim, a->shape);
     if (!out) return nullptr;
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_silu(a, out)) {
+        return out;
+    }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     for (int64_t i = 0; i < a->numel; ++i) {
         const float x = a->data[i];
         out->data[i] = x / (1.0f + std::exp(-x));
@@ -2170,14 +2950,17 @@ F1uxTensor* f1ux_silu_new(const F1uxTensor* a) {
     return out;
 }
 
-F1uxTensor* f1ux_rms_norm_new(const F1uxTensor* x, const F1uxTensor* weight, float eps) {
-    if (!is_valid_f32_tensor(x)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(x->ndim, x->shape);
-    if (!out) return nullptr;
+void f1ux_rms_norm_into(const F1uxTensor* x, const F1uxTensor* weight, float eps, F1uxTensor* out) {
+    if (!is_valid_f32_tensor(x) || !is_valid_f32_tensor(out) || !shapes_equal(x, out)) return;
     const int64_t cols = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
     const int64_t rows = (cols > 0) ? (x->numel / cols) : 0;
     const bool has_w = is_valid_f32_tensor(weight) && weight->numel == cols;
-
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_rms_norm(x, has_w ? weight : nullptr, out, rows, cols, eps)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(x));
+    if (has_w) g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(weight));
     for (int64_t r = 0; r < rows; ++r) {
         const float* row_in  = x->data + r * cols;
         float*       row_out = out->data + r * cols;
@@ -2192,12 +2975,41 @@ F1uxTensor* f1ux_rms_norm_new(const F1uxTensor* x, const F1uxTensor* weight, flo
             row_out[c] = row_in[c] * inv_rms * w;
         }
     }
+    out->gpu_state = 0;
+}
+
+F1uxTensor* f1ux_rms_norm_new(const F1uxTensor* x, const F1uxTensor* weight, float eps) {
+    if (!is_valid_f32_tensor(x)) return nullptr;
+    F1uxTensor* out = tensor_create_uninit(x->ndim, x->shape);
+    if (!out) return nullptr;
+    f1ux_rms_norm_into(x, weight, eps, out);
     return out;
+}
+
+void f1ux_softmax_rows_inplace(F1uxTensor* x) {
+    if (!is_valid_f32_tensor(x)) return;
+    g_cuda.sync_to_cpu(x);
+    const int64_t cols = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (cols > 0) ? (x->numel / cols) : 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        float* row = x->data + r * cols;
+        const float m = dispatch_vec_max(row, cols);
+        double sum = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const float e = std::exp(row[c] - m);
+            row[c] = e;
+            sum += static_cast<double>(e);
+        }
+        const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+        dispatch_vec_scale(row, inv, row, cols);
+    }
+    x->gpu_state = 0;
 }
 
 F1uxTensor* f1ux_softmax_rows_new(const F1uxTensor* a) {
     if (!is_valid_f32_tensor(a)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
+    F1uxTensor* out = tensor_create_uninit(a->ndim, a->shape);
     if (!out) return nullptr;
     const int64_t cols = (a->ndim >= 2) ? a->shape[a->ndim - 1] : a->numel;
     const int64_t rows = (cols > 0) ? (a->numel / cols) : 0;
@@ -2217,61 +3029,59 @@ F1uxTensor* f1ux_softmax_rows_new(const F1uxTensor* a) {
     return out;
 }
 
+void f1ux_rope_inplace(F1uxTensor* x, int64_t pos, float theta) {
+    if (!is_valid_f32_tensor(x)) return;
+    const int64_t dim  = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (dim > 0) ? (x->numel / dim) : 0;
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_rope(x, x, rows, dim, pos, theta, false)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(x);
+    rope_apply_cpu(x->data, x->data, rows, dim, pos, theta, false);
+    x->gpu_state = 0;
+}
+
 F1uxTensor* f1ux_rope_new(const F1uxTensor* x, int64_t pos, float theta) {
     if (!is_valid_f32_tensor(x)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(x->ndim, x->shape);
+    F1uxTensor* out = tensor_create_uninit(x->ndim, x->shape);
     if (!out) return nullptr;
     const int64_t dim  = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
     const int64_t rows = (dim > 0) ? (x->numel / dim) : 0;
-    const int64_t half = dim / 2;
-    const double base  = (theta > 0.0f) ? static_cast<double>(theta) : 10000.0;
-
-    for (int64_t r = 0; r < rows; ++r) {
-        const float* in_r  = x->data + r * dim;
-        float*       out_r = out->data + r * dim;
-        for (int64_t i = 0; i < half; ++i) {
-            const double freq = 1.0 / std::pow(base, (2.0 * static_cast<double>(i)) / static_cast<double>(dim));
-            const double ang  = static_cast<double>(pos) * freq;
-            const float  cs   = static_cast<float>(std::cos(ang));
-            const float  sn   = static_cast<float>(std::sin(ang));
-            const float  x0   = in_r[2 * i];
-            const float  x1   = in_r[2 * i + 1];
-            out_r[2 * i]      = x0 * cs - x1 * sn;
-            out_r[2 * i + 1]  = x0 * sn + x1 * cs;
-        }
-        if ((dim & 1) != 0) {
-            out_r[dim - 1] = in_r[dim - 1];
-        }
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_rope(x, out, rows, dim, pos, theta, false)) {
+        return out;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(x));
+    rope_apply_cpu(x->data, out->data, rows, dim, pos, theta, false);
     return out;
+}
+
+void f1ux_rope_neox_inplace(F1uxTensor* x, int64_t pos, float theta) {
+    if (!is_valid_f32_tensor(x)) return;
+    const int64_t dim  = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (dim > 0) ? (x->numel / dim) : 0;
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_rope(x, x, rows, dim, pos, theta, true)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(x);
+    rope_apply_cpu(x->data, x->data, rows, dim, pos, theta, true);
+    x->gpu_state = 0;
 }
 
 F1uxTensor* f1ux_rope_neox_new(const F1uxTensor* x, int64_t pos, float theta) {
     if (!is_valid_f32_tensor(x)) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create(x->ndim, x->shape);
+    F1uxTensor* out = tensor_create_uninit(x->ndim, x->shape);
     if (!out) return nullptr;
     const int64_t dim  = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
     const int64_t rows = (dim > 0) ? (x->numel / dim) : 0;
-    const int64_t half = dim / 2;
-    const double base  = (theta > 0.0f) ? static_cast<double>(theta) : 10000.0;
-
-    for (int64_t r = 0; r < rows; ++r) {
-        const float* in_r  = x->data + r * dim;
-        float*       out_r = out->data + r * dim;
-        for (int64_t i = 0; i < half; ++i) {
-            const double freq = 1.0 / std::pow(base, (2.0 * static_cast<double>(i)) / static_cast<double>(dim));
-            const double ang  = static_cast<double>(pos) * freq;
-            const float  cs   = static_cast<float>(std::cos(ang));
-            const float  sn   = static_cast<float>(std::sin(ang));
-            const float  x0   = in_r[i];
-            const float  x1   = in_r[i + half];
-            out_r[i]          = x0 * cs - x1 * sn;
-            out_r[i + half]   = x0 * sn + x1 * cs;
-        }
-        if ((dim & 1) != 0) {
-            out_r[dim - 1] = in_r[dim - 1];
-        }
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_rope(x, out, rows, dim, pos, theta, true)) {
+        return out;
     }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(x));
+    rope_apply_cpu(x->data, out->data, rows, dim, pos, theta, true);
     return out;
 }
 
@@ -2280,7 +3090,8 @@ F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_id) {
     const int64_t vocab = table->shape[0];
     const int64_t dim   = table->shape[1];
     if (token_id < 0 || token_id >= vocab) return nullptr;
-    F1uxTensor* out = f1ux_tensor_create_2d(1, dim);
+    const int64_t shape[2] = {1, dim};
+    F1uxTensor* out = tensor_create_uninit(2, shape);
     if (!out) return nullptr;
     std::memcpy(out->data, table->data + token_id * dim, static_cast<size_t>(dim) * sizeof(float));
     return out;
@@ -2288,6 +3099,7 @@ F1uxTensor* f1ux_embedding_new(const F1uxTensor* table, int64_t token_id) {
 
 int64_t f1ux_tensor_argmax(const F1uxTensor* a) {
     if (!is_valid_f32_tensor(a) || a->numel <= 0) return -1;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     int64_t best_idx = 0;
     float   best_val = a->data[0];
     for (int64_t i = 1; i < a->numel; ++i) {
@@ -2461,7 +3273,89 @@ void f1ux_kv_cache_update(F1uxTensor* cache, int64_t pos, const F1uxTensor* vec)
     const int64_t max_seq = cache->shape[0];
     const int64_t kv_dim  = cache->shape[1];
     if (pos < 0 || pos >= max_seq || vec->numel < kv_dim) return;
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_kv_cache_update(cache, pos, vec, kv_dim)) {
+        return;
+    }
+    g_cuda.sync_to_cpu(cache);
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(vec));
     std::memcpy(cache->data + pos * kv_dim, vec->data, static_cast<size_t>(kv_dim) * sizeof(float));
+    cache->gpu_state = 0;
+}
+
+void f1ux_attention_step_into(const F1uxTensor* q,
+                              const F1uxTensor* k_cache,
+                              const F1uxTensor* v_cache,
+                              int64_t pos,
+                              int64_t num_q_heads,
+                              int64_t num_kv_heads,
+                              int64_t head_dim,
+                              F1uxTensor* out) {
+    if (!is_valid_f32_tensor(q) || !is_valid_f32_tensor(k_cache) || !is_valid_f32_tensor(v_cache) || !is_valid_f32_tensor(out)) return;
+    if (pos < 0 || num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0) return;
+    if (k_cache->ndim != 2 || v_cache->ndim != 2 || pos >= k_cache->shape[0] || pos >= v_cache->shape[0]) return;
+    const int64_t q_dim  = num_q_heads * head_dim;
+    const int64_t kv_dim = num_kv_heads * head_dim;
+    if (q->numel < q_dim || out->numel < q_dim || k_cache->shape[1] < kv_dim || v_cache->shape[1] < kv_dim) return;
+
+    const int64_t seq_len = pos + 1;
+    const float   scale   = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    if (g_active_device.load(std::memory_order_relaxed) == F1UX_DEVICE_CUDA &&
+        g_cuda.launch_attention_step(q, k_cache, v_cache, out, seq_len, num_q_heads, num_kv_heads, head_dim, kv_dim, scale)) {
+        return;
+    }
+
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(q));
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(k_cache));
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(v_cache));
+
+    const int64_t kv_mul = std::max<int64_t>(1, num_q_heads / num_kv_heads);
+
+    auto run_head = [&](int64_t h) {
+        thread_local std::vector<float> tl_scores;
+        if (static_cast<int64_t>(tl_scores.size()) < seq_len) {
+            tl_scores.resize(static_cast<size_t>(seq_len));
+        }
+        float* scores = tl_scores.data();
+        const int64_t kv_h = h / kv_mul;
+        const float* q_ptr = q->data + h * head_dim;
+        float*       o_ptr = out->data + h * head_dim;
+
+        float max_s = -std::numeric_limits<float>::infinity();
+        for (int64_t t = 0; t < seq_len; ++t) {
+            const float* k_ptr = k_cache->data + t * kv_dim + kv_h * head_dim;
+            const float s = dispatch_vec_dot(q_ptr, k_ptr, head_dim) * scale;
+            scores[t] = s;
+            if (s > max_s) max_s = s;
+        }
+
+        double sum = 0.0;
+        for (int64_t t = 0; t < seq_len; ++t) {
+            const float e = std::exp(scores[t] - max_s);
+            scores[t] = e;
+            sum += static_cast<double>(e);
+        }
+        const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+
+        std::memset(o_ptr, 0, static_cast<size_t>(head_dim) * sizeof(float));
+        for (int64_t t = 0; t < seq_len; ++t) {
+            const float w = scores[t] * inv;
+            const float* v_ptr = v_cache->data + t * kv_dim + kv_h * head_dim;
+            dispatch_vec_axpy(w, v_ptr, o_ptr, head_dim);
+        }
+    };
+
+    if (num_q_heads > 1) {
+        ml_parallel_for(num_q_heads, [&](int64_t h_start, int64_t h_end) {
+            for (int64_t h = h_start; h < h_end; ++h) {
+                run_head(h);
+            }
+        });
+    } else {
+        run_head(0);
+    }
+    out->gpu_state = 0;
 }
 
 F1uxTensor* f1ux_attention_step(const F1uxTensor* q,
@@ -2473,52 +3367,21 @@ F1uxTensor* f1ux_attention_step(const F1uxTensor* q,
                                 int64_t head_dim) {
     if (!is_valid_f32_tensor(q) || !is_valid_f32_tensor(k_cache) || !is_valid_f32_tensor(v_cache)) return nullptr;
     if (pos < 0 || num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0) return nullptr;
-    if (k_cache->ndim != 2 || v_cache->ndim != 2 || pos >= k_cache->shape[0] || pos >= v_cache->shape[0]) return nullptr;
-    const int64_t q_dim  = num_q_heads * head_dim;
-    const int64_t kv_dim = num_kv_heads * head_dim;
-    if (q->numel < q_dim || k_cache->shape[1] < kv_dim || v_cache->shape[1] < kv_dim) return nullptr;
-
-    F1uxTensor* out = f1ux_tensor_create_2d(1, q_dim);
+    const int64_t q_dim = num_q_heads * head_dim;
+    const int64_t shape[2] = {1, q_dim};
+    F1uxTensor* out = tensor_create_uninit(2, shape);
     if (!out) return nullptr;
-
-    const int64_t seq_len = pos + 1;
-    const int64_t kv_mul  = std::max<int64_t>(1, num_q_heads / num_kv_heads);
-    const float   scale   = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    std::vector<float> scores(static_cast<size_t>(seq_len));
-
-    for (int64_t h = 0; h < num_q_heads; ++h) {
-        const int64_t kv_h = h / kv_mul;
-        const float* q_ptr = q->data + h * head_dim;
-        float*       o_ptr = out->data + h * head_dim;
-
-        float max_s = -std::numeric_limits<float>::infinity();
-        for (int64_t t = 0; t < seq_len; ++t) {
-            const float* k_ptr = k_cache->data + t * kv_dim + kv_h * head_dim;
-            const float s = dispatch_vec_dot(q_ptr, k_ptr, head_dim) * scale;
-            scores[static_cast<size_t>(t)] = s;
-            if (s > max_s) max_s = s;
-        }
-
-        double sum = 0.0;
-        for (int64_t t = 0; t < seq_len; ++t) {
-            const float e = std::exp(scores[static_cast<size_t>(t)] - max_s);
-            scores[static_cast<size_t>(t)] = e;
-            sum += static_cast<double>(e);
-        }
-        const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
-
-        std::memset(o_ptr, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        for (int64_t t = 0; t < seq_len; ++t) {
-            const float w = scores[static_cast<size_t>(t)] * inv;
-            const float* v_ptr = v_cache->data + t * kv_dim + kv_h * head_dim;
-            for (int64_t d = 0; d < head_dim; ++d) {
-                o_ptr[d] += w * v_ptr[d];
-            }
-        }
-    }
+    f1ux_attention_step_into(q, k_cache, v_cache, pos, num_q_heads, num_kv_heads, head_dim, out);
     return out;
 }
 
+void f1ux_ml_gpu_sync(void) {
+    g_cuda.sync_stream();
+}
+
+void f1ux_ml_to_cpu(F1uxTensor* tensor) {
+    g_cuda.sync_to_cpu(tensor);
+}
 } // extern "C"
 
 namespace {
@@ -2893,6 +3756,10 @@ F1uxThreadPool& get_ml_pool() {
     return pool;
 }
 
+void ml_parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
+    get_ml_pool().parallel_for(n, fn);
+}
+
 static inline float f16_to_f32_fast(uint16_t h) {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
     const uint32_t exp  = (h >> 10) & 0x1Fu;
@@ -3094,49 +3961,43 @@ F1uxTensor* f1ux_dequant_q4_k(const void* data, int64_t byte_len, int64_t rows, 
     return out;
 }
 
-F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
-    if (!is_valid_f32_tensor(a) || a->ndim != 2 || !b_data || out_features <= 0) return nullptr;
+void f1ux_matmul_q8_0_into(const F1uxTensor* a, const void* b_data, int64_t b_bytes,
+                           int64_t out_features, F1uxTensor* out) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(out) || a->ndim != 2 || !b_data || out_features <= 0) return;
     const int64_t M = a->shape[0];
     const int64_t K = a->shape[1];
-    if ((K % 32) != 0) return nullptr;
+    if ((K % 32) != 0 || out->shape[0] != M || out->shape[1] != out_features) return;
     const int64_t nb = K / 32;
     const int64_t row_bytes = nb * 34;
-    if (b_bytes < out_features * row_bytes) return nullptr;
+    if (b_bytes < out_features * row_bytes) return;
 
-    /* On CUDA: run directly on compressed VRAM-cached weights (no F32 unpack!) */
     const int dev = g_active_device.load(std::memory_order_relaxed);
     if (dev == F1UX_DEVICE_CUDA) {
-        F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
-        if (out) {
-            if (g_cuda.matmul_quant(0, a->data, b_data, static_cast<size_t>(b_bytes),
-                                    out->data, M, K, out_features, nb)) {
-                return out;
-            }
-            f1ux_tensor_destroy(out);
+        if (g_cuda.matmul_quant_resident(0, a, b_data, static_cast<size_t>(b_bytes),
+                                         out, M, K, out_features, nb)) {
+            return;
         }
     }
     if (dev == F1UX_DEVICE_ROCM) {
+        g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
         F1uxTensor* b_f32 = f1ux_dequant_q8_0(b_data, b_bytes, out_features, K);
         if (b_f32) {
             F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);
             f1ux_tensor_destroy(b_f32);
             if (b_t) {
-                F1uxTensor* res = f1ux_matmul_new(a, b_t);
+                f1ux_matmul(a, b_t, out);
                 f1ux_tensor_destroy(b_t);
-                if (res) return res;
+                return;
             }
         }
     }
-
-    F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
-    if (!out) return nullptr;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     const auto* b_src = static_cast<const uint8_t*>(b_data);
 #if F1UX_ARCH_X86
     const bool use_avx2 = (get_simd_tier() == kSimdAvx2Fma);
 #else
     const bool use_avx2 = false;
 #endif
-
     get_ml_pool().parallel_for(out_features, [&](int64_t n_start, int64_t n_end) {
         for (int64_t m = 0; m < M; ++m) {
             const float* a_row = a->data + m * K;
@@ -3158,60 +4019,67 @@ F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_
                     const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
                     const float* ap = a_row + b * 32;
                     float bsum = 0.0f;
-                    for (int i = 0; i < 32; ++i) {
-                        bsum += ap[i] * static_cast<float>(qs[i]);
-                    }
+                    for (int i = 0; i < 32; ++i) bsum += ap[i] * static_cast<float>(qs[i]);
                     sum += d * bsum;
                 }
                 c_row[n] = sum;
             }
         }
     });
-    return out;
+    out->gpu_state = 0;
 }
 
-F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
+F1uxTensor* f1ux_matmul_q8_0(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
     if (!is_valid_f32_tensor(a) || a->ndim != 2 || !b_data || out_features <= 0) return nullptr;
     const int64_t M = a->shape[0];
     const int64_t K = a->shape[1];
-    if ((K % 256) != 0) return nullptr;
+    if ((K % 32) != 0) return nullptr;
+    const int64_t nb = K / 32;
+    if (b_bytes < out_features * nb * 34) return nullptr;
+    const int64_t shape[2] = {M, out_features};
+    F1uxTensor* out = tensor_create_uninit(2, shape);
+    if (!out) return nullptr;
+    f1ux_matmul_q8_0_into(a, b_data, b_bytes, out_features, out);
+    return out;
+}
+
+void f1ux_matmul_q4_k_into(const F1uxTensor* a, const void* b_data, int64_t b_bytes,
+                           int64_t out_features, F1uxTensor* out) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(out) || a->ndim != 2 || !b_data || out_features <= 0) return;
+    const int64_t M = a->shape[0];
+    const int64_t K = a->shape[1];
+    if ((K % 256) != 0 || out->shape[0] != M || out->shape[1] != out_features) return;
     const int64_t nb = K / 256;
     const int64_t row_bytes = nb * 144;
-    if (b_bytes < out_features * row_bytes) return nullptr;
+    if (b_bytes < out_features * row_bytes) return;
 
     const int dev = g_active_device.load(std::memory_order_relaxed);
     if (dev == F1UX_DEVICE_CUDA) {
-        F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
-        if (out) {
-            if (g_cuda.matmul_quant(1, a->data, b_data, static_cast<size_t>(b_bytes),
-                                    out->data, M, K, out_features, nb)) {
-                return out;
-            }
-            f1ux_tensor_destroy(out);
+        if (g_cuda.matmul_quant_resident(1, a, b_data, static_cast<size_t>(b_bytes),
+                                         out, M, K, out_features, nb)) {
+            return;
         }
     }
     if (dev == F1UX_DEVICE_ROCM) {
+        g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
         F1uxTensor* b_f32 = f1ux_dequant_q4_k(b_data, b_bytes, out_features, K);
         if (b_f32) {
             F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);
             f1ux_tensor_destroy(b_f32);
             if (b_t) {
-                F1uxTensor* res = f1ux_matmul_new(a, b_t);
+                f1ux_matmul(a, b_t, out);
                 f1ux_tensor_destroy(b_t);
-                if (res) return res;
+                return;
             }
         }
     }
-
-    F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
-    if (!out) return nullptr;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     const auto* b_src = static_cast<const uint8_t*>(b_data);
 #if F1UX_ARCH_X86
     const bool use_avx2 = (get_simd_tier() == kSimdAvx2Fma);
 #else
     const bool use_avx2 = false;
 #endif
-
     get_ml_pool().parallel_for(out_features, [&](int64_t n_start, int64_t n_end) {
         for (int64_t m = 0; m < M; ++m) {
             const float* a_row = a->data + m * K;
@@ -3263,6 +4131,20 @@ F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_
             }
         }
     });
+    out->gpu_state = 0;
+}
+
+F1uxTensor* f1ux_matmul_q4_k(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
+    if (!is_valid_f32_tensor(a) || a->ndim != 2 || !b_data || out_features <= 0) return nullptr;
+    const int64_t M = a->shape[0];
+    const int64_t K = a->shape[1];
+    if ((K % 256) != 0) return nullptr;
+    const int64_t nb = K / 256;
+    if (b_bytes < out_features * nb * 144) return nullptr;
+    const int64_t shape[2] = {M, out_features};
+    F1uxTensor* out = tensor_create_uninit(2, shape);
+    if (!out) return nullptr;
+    f1ux_matmul_q4_k_into(a, b_data, b_bytes, out_features, out);
     return out;
 }
 
@@ -3315,48 +4197,43 @@ F1uxTensor* f1ux_dequant_q6_k(const void* data, int64_t byte_len, int64_t rows, 
     return out;
 }
 
-F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
-    if (!is_valid_f32_tensor(a) || a->ndim != 2 || !b_data || out_features <= 0) return nullptr;
+void f1ux_matmul_q6_k_into(const F1uxTensor* a, const void* b_data, int64_t b_bytes,
+                           int64_t out_features, F1uxTensor* out) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(out) || a->ndim != 2 || !b_data || out_features <= 0) return;
     const int64_t M = a->shape[0];
     const int64_t K = a->shape[1];
-    if ((K % 256) != 0) return nullptr;
+    if ((K % 256) != 0 || out->shape[0] != M || out->shape[1] != out_features) return;
     const int64_t nb = K / 256;
     const int64_t row_bytes = nb * 210;
-    if (b_bytes < out_features * row_bytes) return nullptr;
+    if (b_bytes < out_features * row_bytes) return;
 
     const int dev = g_active_device.load(std::memory_order_relaxed);
     if (dev == F1UX_DEVICE_CUDA) {
-        F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
-        if (out) {
-            if (g_cuda.matmul_quant(2, a->data, b_data, static_cast<size_t>(b_bytes),
-                                    out->data, M, K, out_features, nb)) {
-                return out;
-            }
-            f1ux_tensor_destroy(out);
+        if (g_cuda.matmul_quant_resident(2, a, b_data, static_cast<size_t>(b_bytes),
+                                         out, M, K, out_features, nb)) {
+            return;
         }
     }
     if (dev == F1UX_DEVICE_ROCM) {
+        g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
         F1uxTensor* b_f32 = f1ux_dequant_q6_k(b_data, b_bytes, out_features, K);
         if (b_f32) {
             F1uxTensor* b_t = f1ux_tensor_transpose_new(b_f32);
             f1ux_tensor_destroy(b_f32);
             if (b_t) {
-                F1uxTensor* res = f1ux_matmul_new(a, b_t);
+                f1ux_matmul(a, b_t, out);
                 f1ux_tensor_destroy(b_t);
-                if (res) return res;
+                return;
             }
         }
     }
-
-    F1uxTensor* out = f1ux_tensor_create_2d(M, out_features);
-    if (!out) return nullptr;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     const auto* b_src = static_cast<const uint8_t*>(b_data);
 #if F1UX_ARCH_X86
     const bool use_avx2 = (get_simd_tier() == kSimdAvx2Fma);
 #else
     const bool use_avx2 = false;
 #endif
-
     get_ml_pool().parallel_for(out_features, [&](int64_t n_start, int64_t n_end) {
         for (int64_t m = 0; m < M; ++m) {
             const float* a_row = a->data + m * K;
@@ -3404,7 +4281,698 @@ F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_
             }
         }
     });
+    out->gpu_state = 0;
+}
+
+F1uxTensor* f1ux_matmul_q6_k(const F1uxTensor* a, const void* b_data, int64_t b_bytes, int64_t out_features) {
+    if (!is_valid_f32_tensor(a) || a->ndim != 2 || !b_data || out_features <= 0) return nullptr;
+    const int64_t M = a->shape[0];
+    const int64_t K = a->shape[1];
+    if ((K % 256) != 0) return nullptr;
+    const int64_t nb = K / 256;
+    if (b_bytes < out_features * nb * 210) return nullptr;
+    const int64_t shape[2] = {M, out_features};
+    F1uxTensor* out = tensor_create_uninit(2, shape);
+    if (!out) return nullptr;
+    f1ux_matmul_q6_k_into(a, b_data, b_bytes, out_features, out);
     return out;
+}
+
+/* ============================================================================
+ * Training API: Gradients, Backward Kernels, Losses, Optimizers, Init, Checkpoints
+ * ============================================================================ */
+
+} // extern "C"
+
+namespace {
+
+#if F1UX_ARCH_X86
+F1UX_TARGET_AVX2
+void vec_axpy_avx2(float a, const float* x, float* y, int64_t n) {
+    const __m256 va = _mm256_set1_ps(a);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vy = _mm256_loadu_ps(y + i);
+        __m256 vx = _mm256_loadu_ps(x + i);
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, vx, vy));
+    }
+    for (; i < n; ++i) {
+        y[i] += a * x[i];
+    }
+    _mm256_zeroupper();
+}
+
+F1UX_TARGET_AVX2
+void vec_add_acc_avx2(const float* src, float* dst, int64_t n) {
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vd = _mm256_loadu_ps(dst + i);
+        __m256 vs = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(vd, vs));
+    }
+    for (; i < n; ++i) {
+        dst[i] += src[i];
+    }
+    _mm256_zeroupper();
+}
+
+F1UX_TARGET_AVX2
+void vec_relu_backward_avx2(const float* x, const float* d_out, float* d_in, int64_t n) {
+    const __m256 zero = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vx   = _mm256_loadu_ps(x + i);
+        const __m256 vdo  = _mm256_loadu_ps(d_out + i);
+        const __m256 vdi  = _mm256_loadu_ps(d_in + i);
+        const __m256 mask = _mm256_cmp_ps(vx, zero, _CMP_GT_OQ);
+        const __m256 masked = _mm256_and_ps(vdo, mask);
+        _mm256_storeu_ps(d_in + i, _mm256_add_ps(vdi, masked));
+    }
+    for (; i < n; ++i) {
+        if (x[i] > 0.0f) d_in[i] += d_out[i];
+    }
+    _mm256_zeroupper();
+}
+#endif
+
+void dispatch_vec_axpy(float a, const float* x, float* y, int64_t n) {
+#if F1UX_ARCH_X86
+    if (get_simd_tier() == kSimdAvx2Fma) {
+        vec_axpy_avx2(a, x, y, n);
+        return;
+    }
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] += a * x[i];
+    }
+}
+
+void dispatch_vec_add_acc(const float* src, float* dst, int64_t n) {
+#if F1UX_ARCH_X86
+    if (get_simd_tier() == kSimdAvx2Fma) {
+        vec_add_acc_avx2(src, dst, n);
+        return;
+    }
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] += src[i];
+    }
+}
+
+/* dA(M, K) += dOut(M, N) @ B(K, N)^T */
+void matmul_2d_nt_acc(const float* d_out, const float* B, float* dA,
+                      int64_t M, int64_t K, int64_t N) {
+    if (M * K >= 4096) {
+        get_ml_pool().parallel_for(M, [&](int64_t m_start, int64_t m_end) {
+            for (int64_t m = m_start; m < m_end; ++m) {
+                const float* do_row = d_out + m * N;
+                float*       da_row = dA + m * K;
+                for (int64_t k = 0; k < K; ++k) {
+                    da_row[k] += dispatch_vec_dot(do_row, B + k * N, N);
+                }
+            }
+        });
+    } else {
+        for (int64_t m = 0; m < M; ++m) {
+            const float* do_row = d_out + m * N;
+            float*       da_row = dA + m * K;
+            for (int64_t k = 0; k < K; ++k) {
+                da_row[k] += dispatch_vec_dot(do_row, B + k * N, N);
+            }
+        }
+    }
+}
+
+/* dB(K, N) += A(M, K)^T @ dOut(M, N) */
+void matmul_2d_tn_acc(const float* A, const float* d_out, float* dB,
+                      int64_t M, int64_t K, int64_t N) {
+    if (K * N >= 4096) {
+        get_ml_pool().parallel_for(K, [&](int64_t k_start, int64_t k_end) {
+            for (int64_t k = k_start; k < k_end; ++k) {
+                float* db_row = dB + k * N;
+                for (int64_t m = 0; m < M; ++m) {
+                    const float a_mk = A[m * K + k];
+                    if (a_mk != 0.0f) {
+                        dispatch_vec_axpy(a_mk, d_out + m * N, db_row, N);
+                    }
+                }
+            }
+        });
+    } else {
+        for (int64_t m = 0; m < M; ++m) {
+            const float* do_row = d_out + m * N;
+            for (int64_t k = 0; k < K; ++k) {
+                const float a_mk = A[m * K + k];
+                if (a_mk != 0.0f) {
+                    dispatch_vec_axpy(a_mk, do_row, dB + k * N, N);
+                }
+            }
+        }
+    }
+}
+
+struct F1uxSgdOpt {
+    float lr;
+    float momentum;
+    std::unordered_map<const F1uxTensor*, std::vector<float>> velocity;
+};
+
+struct F1uxAdamWState {
+    std::vector<float> m;
+    std::vector<float> v;
+};
+
+struct F1uxAdamWOpt {
+    float   lr;
+    float   beta1;
+    float   beta2;
+    float   eps;
+    float   weight_decay;
+    int64_t step;
+    std::unordered_map<const F1uxTensor*, F1uxAdamWState> states;
+};
+
+} // namespace
+
+extern "C" {
+
+F1uxTensor* f1ux_tensor_grad(F1uxTensor* tensor) {
+    if (!is_valid_f32_tensor(tensor)) return nullptr;
+    if (!tensor->grad) {
+        tensor->grad = f1ux_tensor_create(tensor->ndim, tensor->shape);
+    }
+    return tensor->grad;
+}
+
+void f1ux_tensor_zero_grad(F1uxTensor* tensor) {
+    if (!tensor || !tensor->grad || !tensor->grad->data) return;
+    std::memset(tensor->grad->data, 0, static_cast<size_t>(tensor->grad->numel) * sizeof(float));
+}
+
+F1uxTensor* f1ux_gelu_new(const F1uxTensor* a) {
+    if (!is_valid_f32_tensor(a)) return nullptr;
+    F1uxTensor* out = f1ux_tensor_create(a->ndim, a->shape);
+    if (!out) return nullptr;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    for (int64_t i = 0; i < a->numel; ++i) {
+        const float x = a->data[i];
+        const float u = kSqrt2OverPi * (x + kCoeff * x * x * x);
+        out->data[i] = 0.5f * x * (1.0f + std::tanh(u));
+    }
+    return out;
+}
+
+void f1ux_matmul_backward(const F1uxTensor* a, const F1uxTensor* b,
+                          const F1uxTensor* d_out, F1uxTensor* d_a, F1uxTensor* d_b) {
+    if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b) || !is_valid_f32_tensor(d_out)) return;
+
+    if (a->ndim == 2 && b->ndim == 2 && d_out->ndim == 2) {
+        const int64_t M = a->shape[0];
+        const int64_t K = a->shape[1];
+        const int64_t N = b->shape[1];
+        if (b->shape[0] != K || d_out->shape[0] != M || d_out->shape[1] != N) return;
+        if (is_valid_f32_tensor(d_a) && shapes_equal(d_a, a)) {
+            matmul_2d_nt_acc(d_out->data, b->data, d_a->data, M, K, N);
+        }
+        if (is_valid_f32_tensor(d_b) && shapes_equal(d_b, b)) {
+            matmul_2d_tn_acc(a->data, d_out->data, d_b->data, M, K, N);
+        }
+        return;
+    }
+
+    if (a->ndim == 1 && b->ndim == 2 && d_out->ndim == 1) {
+        const int64_t K = a->shape[0];
+        const int64_t N = b->shape[1];
+        if (b->shape[0] != K || d_out->shape[0] != N) return;
+        if (is_valid_f32_tensor(d_a) && shapes_equal(d_a, a)) {
+            matmul_2d_nt_acc(d_out->data, b->data, d_a->data, 1, K, N);
+        }
+        if (is_valid_f32_tensor(d_b) && shapes_equal(d_b, b)) {
+            matmul_2d_tn_acc(a->data, d_out->data, d_b->data, 1, K, N);
+        }
+        return;
+    }
+
+    if (a->ndim == 3 && d_out->ndim == 3 && (b->ndim == 3 || b->ndim == 2)) {
+        const int64_t B = a->shape[0];
+        const int64_t M = a->shape[1];
+        const int64_t K = a->shape[2];
+        const int64_t N = (b->ndim == 3) ? b->shape[2] : b->shape[1];
+        if (b->ndim == 3 && (b->shape[0] != B || b->shape[1] != K)) return;
+        if (b->ndim == 2 && b->shape[0] != K) return;
+        if (d_out->shape[0] != B || d_out->shape[1] != M || d_out->shape[2] != N) return;
+
+        const bool do_da = is_valid_f32_tensor(d_a) && shapes_equal(d_a, a);
+        const bool do_db = is_valid_f32_tensor(d_b) && shapes_equal(d_b, b);
+        const int64_t a_stride = M * K;
+        const int64_t b_stride = (b->ndim == 3) ? (K * N) : 0;
+        const int64_t c_stride = M * N;
+
+        for (int64_t batch = 0; batch < B; ++batch) {
+            const float* a_sl  = a->data + batch * a_stride;
+            const float* b_sl  = b->data + batch * b_stride;
+            const float* do_sl = d_out->data + batch * c_stride;
+            if (do_da) matmul_2d_nt_acc(do_sl, b_sl, d_a->data + batch * a_stride, M, K, N);
+            if (do_db) matmul_2d_tn_acc(a_sl, do_sl, d_b->data + batch * b_stride, M, K, N);
+        }
+    }
+}
+
+void f1ux_add_backward(const F1uxTensor* d_out, F1uxTensor* d_a, F1uxTensor* d_b) {
+    if (!is_valid_f32_tensor(d_out)) return;
+    if (is_valid_f32_tensor(d_a) && shapes_equal(d_out, d_a)) {
+        dispatch_vec_add_acc(d_out->data, d_a->data, d_out->numel);
+    }
+    if (is_valid_f32_tensor(d_b)) {
+        if (shapes_equal(d_out, d_b)) {
+            dispatch_vec_add_acc(d_out->data, d_b->data, d_out->numel);
+        } else if (d_b->numel == 1) {
+            d_b->data[0] += dispatch_vec_sum(d_out->data, d_out->numel);
+        } else {
+            f1ux_bias_add_backward(d_out, d_b);
+        }
+    }
+}
+
+void f1ux_bias_add_backward(const F1uxTensor* d_out, F1uxTensor* d_bias) {
+    if (!is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_bias)) return;
+    const int64_t last_dim = d_out->shape[d_out->ndim - 1];
+    if (d_bias->numel != last_dim) return;
+    const int64_t rows = d_out->numel / last_dim;
+    for (int64_t r = 0; r < rows; ++r) {
+        dispatch_vec_add_acc(d_out->data + r * last_dim, d_bias->data, last_dim);
+    }
+}
+
+void f1ux_relu_backward(const F1uxTensor* x, const F1uxTensor* d_out, F1uxTensor* d_in) {
+    if (!is_valid_f32_tensor(x) || !is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_in)) return;
+    if (!shapes_equal(x, d_out) || !shapes_equal(x, d_in)) return;
+#if F1UX_ARCH_X86
+    if (get_simd_tier() == kSimdAvx2Fma) {
+        vec_relu_backward_avx2(x->data, d_out->data, d_in->data, x->numel);
+        return;
+    }
+#endif
+    for (int64_t i = 0; i < x->numel; ++i) {
+        if (x->data[i] > 0.0f) d_in->data[i] += d_out->data[i];
+    }
+}
+
+void f1ux_gelu_backward(const F1uxTensor* x, const F1uxTensor* d_out, F1uxTensor* d_in) {
+    if (!is_valid_f32_tensor(x) || !is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_in)) return;
+    if (!shapes_equal(x, d_out) || !shapes_equal(x, d_in)) return;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    for (int64_t i = 0; i < x->numel; ++i) {
+        const float xv = x->data[i];
+        const float x2 = xv * xv;
+        const float u  = kSqrt2OverPi * (xv + kCoeff * xv * x2);
+        const float th = std::tanh(u);
+        const float sech2 = 1.0f - th * th;
+        const float du = kSqrt2OverPi * (1.0f + 3.0f * kCoeff * x2);
+        const float grad = 0.5f * (1.0f + th) + 0.5f * xv * sech2 * du;
+        d_in->data[i] += d_out->data[i] * grad;
+    }
+}
+
+void f1ux_silu_backward(const F1uxTensor* x, const F1uxTensor* d_out, F1uxTensor* d_in) {
+    if (!is_valid_f32_tensor(x) || !is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_in)) return;
+    if (!shapes_equal(x, d_out) || !shapes_equal(x, d_in)) return;
+    for (int64_t i = 0; i < x->numel; ++i) {
+        const float xv = x->data[i];
+        const float s  = 1.0f / (1.0f + std::exp(-xv));
+        const float grad = s * (1.0f + xv * (1.0f - s));
+        d_in->data[i] += d_out->data[i] * grad;
+    }
+}
+
+void f1ux_softmax_backward(const F1uxTensor* probs, const F1uxTensor* d_out, F1uxTensor* d_in) {
+    if (!is_valid_f32_tensor(probs) || !is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_in)) return;
+    if (!shapes_equal(probs, d_out) || !shapes_equal(probs, d_in)) return;
+    const int64_t cols = (probs->ndim >= 2) ? probs->shape[probs->ndim - 1] : probs->numel;
+    const int64_t rows = (cols > 0) ? (probs->numel / cols) : 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* p_row  = probs->data + r * cols;
+        const float* do_row = d_out->data + r * cols;
+        float*       di_row = d_in->data  + r * cols;
+        const float  dot    = dispatch_vec_dot(p_row, do_row, cols);
+        for (int64_t c = 0; c < cols; ++c) {
+            di_row[c] += p_row[c] * (do_row[c] - dot);
+        }
+    }
+}
+
+void f1ux_rmsnorm_backward(const F1uxTensor* x, const F1uxTensor* weight,
+                           const F1uxTensor* d_out, float eps,
+                           F1uxTensor* d_x, F1uxTensor* d_weight) {
+    if (!is_valid_f32_tensor(x) || !is_valid_f32_tensor(d_out)) return;
+    if (!shapes_equal(x, d_out)) return;
+    const int64_t cols = (x->ndim >= 2) ? x->shape[x->ndim - 1] : x->numel;
+    const int64_t rows = (cols > 0) ? (x->numel / cols) : 0;
+    const bool has_w   = is_valid_f32_tensor(weight) && weight->numel == cols;
+    const bool do_dx   = is_valid_f32_tensor(d_x) && shapes_equal(d_x, x);
+    const bool do_dw   = is_valid_f32_tensor(d_weight) && d_weight->numel == cols;
+    if (!do_dx && !do_dw) return;
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* xr  = x->data + r * cols;
+        const float* dor = d_out->data + r * cols;
+        double ss = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const double v = static_cast<double>(xr[c]);
+            ss += v * v;
+        }
+        const float inv_rms  = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(cols)) + eps);
+        const float inv_rms2 = inv_rms * inv_rms;
+
+        double m_sum = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const float w = has_w ? weight->data[c] : 1.0f;
+            if (do_dw) {
+                d_weight->data[c] += dor[c] * xr[c] * inv_rms;
+            }
+            if (do_dx) {
+                m_sum += static_cast<double>(dor[c] * w * xr[c]);
+            }
+        }
+        if (do_dx) {
+            const float m_mean = static_cast<float>(m_sum / static_cast<double>(cols));
+            float* dxr = d_x->data + r * cols;
+            for (int64_t c = 0; c < cols; ++c) {
+                const float w = has_w ? weight->data[c] : 1.0f;
+                dxr[c] += inv_rms * (dor[c] * w - xr[c] * inv_rms2 * m_mean);
+            }
+        }
+    }
+}
+
+void f1ux_embedding_backward(const F1uxTensor* d_out, int64_t token_id, F1uxTensor* d_table) {
+    if (!is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_table) || d_table->ndim != 2) return;
+    const int64_t vocab = d_table->shape[0];
+    const int64_t dim   = d_table->shape[1];
+    if (token_id < 0 || token_id >= vocab || d_out->numel < dim) return;
+    dispatch_vec_add_acc(d_out->data, d_table->data + token_id * dim, dim);
+}
+
+void f1ux_embedding_backward_batch(const F1uxTensor* d_out, const int64_t* token_ids,
+                                   int64_t num_tokens, F1uxTensor* d_table) {
+    if (!is_valid_f32_tensor(d_out) || !is_valid_f32_tensor(d_table) || d_table->ndim != 2) return;
+    if (!token_ids || num_tokens <= 0) return;
+    const int64_t vocab = d_table->shape[0];
+    const int64_t dim   = d_table->shape[1];
+    if (d_out->numel < num_tokens * dim) return;
+    for (int64_t i = 0; i < num_tokens; ++i) {
+        const int64_t tid = token_ids[i];
+        if (tid >= 0 && tid < vocab) {
+            dispatch_vec_add_acc(d_out->data + i * dim, d_table->data + tid * dim, dim);
+        }
+    }
+}
+
+float f1ux_mse_loss(const F1uxTensor* pred, const F1uxTensor* target) {
+    if (!is_valid_f32_tensor(pred) || !is_valid_f32_tensor(target) || !shapes_equal(pred, target)) {
+        return 0.0f;
+    }
+    double sum = 0.0;
+    for (int64_t i = 0; i < pred->numel; ++i) {
+        const double d = static_cast<double>(pred->data[i]) - static_cast<double>(target->data[i]);
+        sum += d * d;
+    }
+    return static_cast<float>(sum / static_cast<double>(pred->numel));
+}
+
+void f1ux_mse_loss_backward(const F1uxTensor* pred, const F1uxTensor* target, F1uxTensor* d_pred) {
+    if (!is_valid_f32_tensor(pred) || !is_valid_f32_tensor(target) || !is_valid_f32_tensor(d_pred)) return;
+    if (!shapes_equal(pred, target) || !shapes_equal(pred, d_pred)) return;
+    const float scale = 2.0f / static_cast<float>(pred->numel);
+    for (int64_t i = 0; i < pred->numel; ++i) {
+        d_pred->data[i] += scale * (pred->data[i] - target->data[i]);
+    }
+}
+
+float f1ux_cross_entropy_loss(const F1uxTensor* logits, const int64_t* targets, int64_t num_targets) {
+    if (!is_valid_f32_tensor(logits) || !targets || num_targets <= 0) return 0.0f;
+    const int64_t cols = (logits->ndim >= 2) ? logits->shape[logits->ndim - 1] : logits->numel;
+    const int64_t rows = (cols > 0) ? (logits->numel / cols) : 0;
+    if (rows != num_targets || cols <= 0) return 0.0f;
+
+    double total_loss = 0.0;
+    int64_t valid = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t tgt = targets[r];
+        if (tgt < 0 || tgt >= cols) continue;
+        const float* row = logits->data + r * cols;
+        const float  max_logit = dispatch_vec_max(row, cols);
+        double sum_exp = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            sum_exp += std::exp(static_cast<double>(row[c] - max_logit));
+        }
+        const double log_sum_exp = static_cast<double>(max_logit) + std::log(sum_exp);
+        total_loss += log_sum_exp - static_cast<double>(row[tgt]);
+        ++valid;
+    }
+    return (valid > 0) ? static_cast<float>(total_loss / static_cast<double>(valid)) : 0.0f;
+}
+
+void f1ux_cross_entropy_loss_backward(const F1uxTensor* logits, const int64_t* targets,
+                                      int64_t num_targets, F1uxTensor* d_logits) {
+    if (!is_valid_f32_tensor(logits) || !is_valid_f32_tensor(d_logits) || !targets || num_targets <= 0) return;
+    if (!shapes_equal(logits, d_logits)) return;
+    const int64_t cols = (logits->ndim >= 2) ? logits->shape[logits->ndim - 1] : logits->numel;
+    const int64_t rows = (cols > 0) ? (logits->numel / cols) : 0;
+    if (rows != num_targets || cols <= 0) return;
+
+    int64_t valid = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        if (targets[r] >= 0 && targets[r] < cols) ++valid;
+    }
+    if (valid == 0) return;
+    const float inv_n = 1.0f / static_cast<float>(valid);
+
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t tgt = targets[r];
+        if (tgt < 0 || tgt >= cols) continue;
+        const float* row = logits->data + r * cols;
+        float*       dl  = d_logits->data + r * cols;
+        const float  max_logit = dispatch_vec_max(row, cols);
+        double sum_exp = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            sum_exp += std::exp(static_cast<double>(row[c] - max_logit));
+        }
+        const float inv_sum = static_cast<float>(1.0 / sum_exp);
+        for (int64_t c = 0; c < cols; ++c) {
+            const float p = std::exp(row[c] - max_logit) * inv_sum;
+            const float g = (c == tgt) ? (p - 1.0f) : p;
+            dl[c] += g * inv_n;
+        }
+    }
+}
+
+void* f1ux_sgd_create(float lr, float momentum) {
+    auto* opt = new (std::nothrow) F1uxSgdOpt();
+    if (!opt) return nullptr;
+    opt->lr = lr;
+    opt->momentum = momentum;
+    return opt;
+}
+
+void f1ux_sgd_set_lr(void* opt_ptr, float lr) {
+    if (!opt_ptr) return;
+    static_cast<F1uxSgdOpt*>(opt_ptr)->lr = lr;
+}
+
+void f1ux_sgd_step(void* opt_ptr, F1uxTensor* const* params, int64_t num_params) {
+    if (!opt_ptr || !params || num_params <= 0) return;
+    auto* opt = static_cast<F1uxSgdOpt*>(opt_ptr);
+    const float lr = opt->lr;
+    const float mom = opt->momentum;
+
+    for (int64_t i = 0; i < num_params; ++i) {
+        F1uxTensor* p = params[i];
+        if (!is_valid_f32_tensor(p) || !is_valid_f32_tensor(p->grad)) continue;
+        const float* g = p->grad->data;
+        float* w = p->data;
+        const int64_t n = p->numel;
+        if (mom != 0.0f) {
+            auto& v = opt->velocity[p];
+            if (static_cast<int64_t>(v.size()) != n) {
+                v.assign(static_cast<size_t>(n), 0.0f);
+            }
+            for (int64_t j = 0; j < n; ++j) {
+                v[static_cast<size_t>(j)] = mom * v[static_cast<size_t>(j)] + g[j];
+                w[j] -= lr * v[static_cast<size_t>(j)];
+            }
+        } else {
+            dispatch_vec_axpy(-lr, g, w, n);
+        }
+    }
+}
+
+void f1ux_sgd_destroy(void* opt_ptr) {
+    delete static_cast<F1uxSgdOpt*>(opt_ptr);
+}
+
+void* f1ux_adamw_create(float lr, float beta1, float beta2, float eps, float weight_decay) {
+    auto* opt = new (std::nothrow) F1uxAdamWOpt();
+    if (!opt) return nullptr;
+    opt->lr = lr;
+    opt->beta1 = beta1;
+    opt->beta2 = beta2;
+    opt->eps = eps;
+    opt->weight_decay = weight_decay;
+    opt->step = 0;
+    return opt;
+}
+
+void f1ux_adamw_set_lr(void* opt_ptr, float lr) {
+    if (!opt_ptr) return;
+    static_cast<F1uxAdamWOpt*>(opt_ptr)->lr = lr;
+}
+
+void f1ux_adamw_step(void* opt_ptr, F1uxTensor* const* params, int64_t num_params) {
+    if (!opt_ptr || !params || num_params <= 0) return;
+    auto* opt = static_cast<F1uxAdamWOpt*>(opt_ptr);
+    opt->step += 1;
+    const double b1t = std::pow(static_cast<double>(opt->beta1), static_cast<double>(opt->step));
+    const double b2t = std::pow(static_cast<double>(opt->beta2), static_cast<double>(opt->step));
+    const float inv_bc1 = static_cast<float>(1.0 / (1.0 - b1t));
+    const float inv_bc2 = static_cast<float>(1.0 / (1.0 - b2t));
+    const float lr = opt->lr;
+    const float b1 = opt->beta1;
+    const float b2 = opt->beta2;
+    const float one_minus_b1 = 1.0f - b1;
+    const float one_minus_b2 = 1.0f - b2;
+    const float eps = opt->eps;
+    const float wd_scale = 1.0f - lr * opt->weight_decay;
+
+    for (int64_t i = 0; i < num_params; ++i) {
+        F1uxTensor* p = params[i];
+        if (!is_valid_f32_tensor(p) || !is_valid_f32_tensor(p->grad)) continue;
+        const float* g = p->grad->data;
+        float* w = p->data;
+        const int64_t n = p->numel;
+        auto& st = opt->states[p];
+        if (static_cast<int64_t>(st.m.size()) != n) {
+            st.m.assign(static_cast<size_t>(n), 0.0f);
+            st.v.assign(static_cast<size_t>(n), 0.0f);
+        }
+        float* m = st.m.data();
+        float* v = st.v.data();
+        for (int64_t j = 0; j < n; ++j) {
+            const float gj = g[j];
+            const float mj = b1 * m[j] + one_minus_b1 * gj;
+            const float vj = b2 * v[j] + one_minus_b2 * (gj * gj);
+            m[j] = mj;
+            v[j] = vj;
+            const float m_hat = mj * inv_bc1;
+            const float v_hat = vj * inv_bc2;
+            w[j] = w[j] * wd_scale - lr * (m_hat / (std::sqrt(v_hat) + eps));
+        }
+    }
+}
+
+void f1ux_adamw_destroy(void* opt_ptr) {
+    delete static_cast<F1uxAdamWOpt*>(opt_ptr);
+}
+
+float f1ux_clip_grad_norm(F1uxTensor* const* params, int64_t num_params, float max_norm) {
+    if (!params || num_params <= 0 || max_norm <= 0.0f) return 0.0f;
+    double sum_sq = 0.0;
+    for (int64_t i = 0; i < num_params; ++i) {
+        const F1uxTensor* p = params[i];
+        if (!is_valid_f32_tensor(p) || !is_valid_f32_tensor(p->grad)) continue;
+        sum_sq += static_cast<double>(dispatch_vec_dot(p->grad->data, p->grad->data, p->grad->numel));
+    }
+    const float total_norm = static_cast<float>(std::sqrt(sum_sq));
+    if (total_norm > max_norm && total_norm > 0.0f) {
+        const float clip_coef = max_norm / (total_norm + 1e-6f);
+        for (int64_t i = 0; i < num_params; ++i) {
+            F1uxTensor* p = params[i];
+            if (!is_valid_f32_tensor(p) || !is_valid_f32_tensor(p->grad)) continue;
+            dispatch_vec_scale(p->grad->data, clip_coef, p->grad->data, p->grad->numel);
+        }
+    }
+    return total_norm;
+}
+
+float f1ux_cosine_annealing_lr(int64_t step, int64_t total_steps, float max_lr, float min_lr) {
+    if (total_steps <= 0) return min_lr;
+    if (step <= 0) return max_lr;
+    if (step >= total_steps) return min_lr;
+    constexpr double kPi = 3.14159265358979323846;
+    const double progress = static_cast<double>(step) / static_cast<double>(total_steps);
+    const double cos_val = 0.5 * (1.0 + std::cos(kPi * progress));
+    return min_lr + static_cast<float>(cos_val * static_cast<double>(max_lr - min_lr));
+}
+
+void f1ux_xavier_uniform(F1uxTensor* tensor, int64_t fan_in, int64_t fan_out) {
+    if (!is_valid_f32_tensor(tensor) || fan_in <= 0 || fan_out <= 0) return;
+    const double limit = std::sqrt(6.0 / static_cast<double>(fan_in + fan_out));
+    std::lock_guard<std::mutex> lock(g_rng_mutex);
+    for (int64_t i = 0; i < tensor->numel; ++i) {
+        const double u = next_uniform01_locked();
+        tensor->data[i] = static_cast<float>((2.0 * u - 1.0) * limit);
+    }
+}
+
+void f1ux_kaiming_normal(F1uxTensor* tensor, int64_t fan_in) {
+    if (!is_valid_f32_tensor(tensor) || fan_in <= 0) return;
+    f1ux_tensor_fill_randn(tensor);
+    const float std_dev = static_cast<float>(std::sqrt(2.0 / static_cast<double>(fan_in)));
+    dispatch_vec_scale(tensor->data, std_dev, tensor->data, tensor->numel);
+}
+
+bool f1ux_save_safetensors(const char* path, const F1uxStr* names,
+                           F1uxTensor* const* tensors, int64_t count) {
+    if (!path || !names || !tensors || count <= 0) return false;
+    std::string header = "{";
+    uint64_t offset = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        const F1uxTensor* t = tensors[i];
+        if (!is_valid_f32_tensor(t) || !names[i].data || names[i].len <= 0) return false;
+        if (i > 0) header.push_back(',');
+        header.push_back('"');
+        header.append(names[i].data, static_cast<size_t>(names[i].len));
+        header += "\":{\"dtype\":\"F32\",\"shape\":[";
+        for (int64_t d = 0; d < t->ndim; ++d) {
+            if (d > 0) header.push_back(',');
+            header += std::to_string(t->shape[d]);
+        }
+        const uint64_t byte_len = static_cast<uint64_t>(t->numel) * sizeof(float);
+        header += "],\"data_offsets\":[";
+        header += std::to_string(offset);
+        header.push_back(',');
+        header += std::to_string(offset + byte_len);
+        header += "]}";
+        offset += byte_len;
+    }
+    header.push_back('}');
+
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    const uint64_t header_len = static_cast<uint64_t>(header.size());
+    bool ok = (std::fwrite(&header_len, sizeof(uint64_t), 1, f) == 1) &&
+              (std::fwrite(header.data(), 1, header.size(), f) == header.size());
+    for (int64_t i = 0; ok && i < count; ++i) {
+        const F1uxTensor* t = tensors[i];
+        const size_t n = static_cast<size_t>(t->numel);
+        ok = (std::fwrite(t->data, sizeof(float), n, f) == n);
+    }
+    std::fclose(f);
+    return ok;
+}
+
+bool f1ux_load_safetensors_into(const char* path, const char* tensor_name, F1uxTensor* dst) {
+    if (!is_valid_f32_tensor(dst)) return false;
+    F1uxTensor* loaded = f1ux_load_safetensors(path, tensor_name);
+    if (!loaded) return false;
+    const bool ok = shapes_equal(loaded, dst);
+    if (ok) {
+        std::memcpy(dst->data, loaded->data, static_cast<size_t>(dst->numel) * sizeof(float));
+    }
+    f1ux_tensor_destroy(loaded);
+    return ok;
 }
 
 } // extern "C"

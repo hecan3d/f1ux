@@ -511,6 +511,7 @@ int cmd_doc(const std::string& mod) {
          "  io.list_dir(path: str, arena: ptr) -> slice[str]\n"
          "  io.sha256(path: str, arena: ptr) -> str\n"
          "  io.sha256_str(data: str, arena: ptr) -> str\n"
+         "  io.mmap_open(path: str) -> ptr | io.mmap_data(mf) -> ptr | io.mmap_size(mf) -> i64 | io.mmap_close(mf)\n"
          "  io.last_error() -> str\n"},
         {"mem", "Arena allocator & dynamic list[T]",
          "  mem.arena_create(capacity_bytes: i64) -> ptr\n"
@@ -544,13 +545,25 @@ int cmd_doc(const std::string& mod) {
          "  archive.pack(src_dir: str, archive_path: str) -> bool\n"
          "  archive.extract(archive_path: str, dest_dir: str) -> bool\n"
          "  archive.last_error() -> str\n"},
-        {"ml", "Tensors, GGUF, quantized matmul & GPU",
+        {"ml", "Tensors, GGUF, quantized matmul, GPU & Training API",
          "  zeros(rows, cols) / randn(rows, cols) / matmul(a, b, c)\n"
          "  ml.has_cuda() -> bool | ml.has_rocm() -> bool | ml.device() -> str\n"
          "  ml.gguf_open(path: str) -> ptr | ml.gguf_tensor(gguf, name: str) -> tensor\n"
          "  ml.matmul_q4_k(x, qdata, out, M, N, K) / matmul_q6_k / matmul_q8_0\n"
-         "  ml.rmsnorm / ml.rope / ml.softmax / ml.silu_mul / ml.argmax\n"
-         "  ml.tokenizer_load(gguf: ptr) -> ptr | ml.tokenizer_encode / decode\n"},
+         "  ml.rms_norm / ml.rope / ml.softmax / ml.silu / ml.gelu / ml.argmax\n"
+         "  In-place: ml.rms_norm_into / silu_inplace / silu_mul_into / add_inplace / mul_inplace\n"
+         "            ml.rope_inplace / rope_neox_inplace / softmax_inplace / attention_step_into\n"
+         "            ml.matmul_q4_k_into / matmul_q6_k_into / matmul_q8_0_into | ml.gpu_sync() / to_cpu(t)\n"
+         "  ml.tokenizer_load(gguf: ptr) -> ptr | ml.tokenizer_encode / decode\n"
+         "  Training: ml.grad(t) -> tensor | ml.zero_grad(t) | ml.seed(seed)\n"
+         "  Backward: ml.matmul_backward / add_backward / bias_add_backward\n"
+         "            ml.relu_backward / gelu_backward / silu_backward / softmax_backward\n"
+         "            ml.rmsnorm_backward / embedding_backward / embedding_backward_batch\n"
+         "  Losses:   ml.mse_loss / mse_loss_backward | ml.cross_entropy_loss / _backward\n"
+         "  Optim:    ml.sgd_create / sgd_step / sgd_set_lr / sgd_destroy\n"
+         "            ml.adamw_create / adamw_step / adamw_set_lr / adamw_destroy\n"
+         "            ml.clip_grad_norm(params, max_norm) | ml.cosine_annealing_lr(...)\n"
+         "  Init/IO:  ml.xavier_uniform / ml.kaiming_normal | ml.save_safetensors / load_safetensors_into\n"},
         {"strings", "String utilities",
          "  strings.contains(s: str, sub: str) -> bool\n"
          "  strings.starts_with(s: str, prefix: str) -> bool\n"

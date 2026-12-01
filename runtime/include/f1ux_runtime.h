@@ -72,13 +72,17 @@ typedef enum F1uxDType {
 } F1uxDType;
 
 typedef struct F1uxTensor {
-    float*  data;                           /* Буфер выровнен по границе 32 байта (AVX2) */
-    int64_t ndim;                           /* Число осей (1..F1UX_TENSOR_MAX_DIMS) */
-    int64_t shape[F1UX_TENSOR_MAX_DIMS];    /* Размеры по осям */
-    int64_t strides[F1UX_TENSOR_MAX_DIMS];  /* Шаги в элементах */
-    int64_t numel;                          /* Общее число элементов */
-    int32_t dtype;                          /* F1uxDType */
-    int32_t owns_data;                      /* 1 — память принадлежит дескриптору, 0 — арена/view */
+    float*             data;                /* Буфер выровнен по границе 32 байта (AVX2) */
+    int64_t            ndim;                /* Число осей (1..F1UX_TENSOR_MAX_DIMS) */
+    int64_t            shape[F1UX_TENSOR_MAX_DIMS];    /* Размеры по осям */
+    int64_t            strides[F1UX_TENSOR_MAX_DIMS];  /* Шаги в элементах */
+    int64_t            numel;               /* Общее число элементов */
+    int32_t            dtype;               /* F1uxDType */
+    int32_t            owns_data;           /* 1 — память принадлежит дескриптору, 0 — арена/view */
+    struct F1uxTensor* grad;                /* Ленивый буфер градиентов (nullptr если не требуется) */
+    uint64_t           gpu_ptr;             /* Резидентный адрес в VRAM (0 если не выделен) */
+    int32_t            gpu_state;           /* 0=cpu_only, 1=gpu_valid, 2=both_valid */
+    int32_t            _pad_gpu;
 } F1uxTensor;
 
 F1UX_STATIC_ASSERT(sizeof(F1uxStr) == 16,    "F1uxStr must be 16 bytes");
@@ -87,7 +91,7 @@ F1UX_STATIC_ASSERT(sizeof(F1uxVec3) == 12,   "F1uxVec3 must be 12 bytes");
 F1UX_STATIC_ASSERT(sizeof(F1uxVec4) == 16,   "F1uxVec4 must be 16 bytes");
 F1UX_STATIC_ASSERT(sizeof(F1uxMat4) == 64,   "F1uxMat4 must be 64 bytes");
 F1UX_STATIC_ASSERT(sizeof(F1uxColor) == 16,  "F1uxColor must be 16 bytes");
-F1UX_STATIC_ASSERT(sizeof(F1uxTensor) == 160,"F1uxTensor must be 160 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxTensor) == 184,"F1uxTensor must be 184 bytes");
 
 /* ============================================================================
  * 2. rt_mem: Линейный арена-аллокатор и выровненное выделение памяти
@@ -200,6 +204,72 @@ F1UX_API F1uxTensor* f1ux_attention_step(const F1uxTensor* q,
                                          int64_t num_q_heads,
                                          int64_t num_kv_heads,
                                          int64_t head_dim);
+
+/* Training API: Gradients, Backward Kernels, Losses, Optimizers, Init, Checkpoints */
+F1UX_API F1uxTensor* f1ux_tensor_grad(F1uxTensor* tensor);
+F1UX_API void        f1ux_tensor_zero_grad(F1uxTensor* tensor);
+F1UX_API F1uxTensor* f1ux_gelu_new(const F1uxTensor* a);
+
+F1UX_API void        f1ux_matmul_backward(const F1uxTensor* a, const F1uxTensor* b,
+                                          const F1uxTensor* d_out, F1uxTensor* d_a, F1uxTensor* d_b);
+F1UX_API void        f1ux_add_backward(const F1uxTensor* d_out, F1uxTensor* d_a, F1uxTensor* d_b);
+F1UX_API void        f1ux_bias_add_backward(const F1uxTensor* d_out, F1uxTensor* d_bias);
+F1UX_API void        f1ux_relu_backward(const F1uxTensor* x, const F1uxTensor* d_out, F1uxTensor* d_in);
+F1UX_API void        f1ux_gelu_backward(const F1uxTensor* x, const F1uxTensor* d_out, F1uxTensor* d_in);
+F1UX_API void        f1ux_silu_backward(const F1uxTensor* x, const F1uxTensor* d_out, F1uxTensor* d_in);
+F1UX_API void        f1ux_softmax_backward(const F1uxTensor* probs, const F1uxTensor* d_out, F1uxTensor* d_in);
+F1UX_API void        f1ux_rmsnorm_backward(const F1uxTensor* x, const F1uxTensor* weight,
+                                           const F1uxTensor* d_out, float eps,
+                                           F1uxTensor* d_x, F1uxTensor* d_weight);
+F1UX_API void        f1ux_embedding_backward(const F1uxTensor* d_out, int64_t token_id, F1uxTensor* d_table);
+F1UX_API void        f1ux_embedding_backward_batch(const F1uxTensor* d_out, const int64_t* token_ids,
+                                                   int64_t num_tokens, F1uxTensor* d_table);
+
+F1UX_API float       f1ux_mse_loss(const F1uxTensor* pred, const F1uxTensor* target);
+F1UX_API void        f1ux_mse_loss_backward(const F1uxTensor* pred, const F1uxTensor* target, F1uxTensor* d_pred);
+F1UX_API float       f1ux_cross_entropy_loss(const F1uxTensor* logits, const int64_t* targets, int64_t num_targets);
+F1UX_API void        f1ux_cross_entropy_loss_backward(const F1uxTensor* logits, const int64_t* targets,
+                                                      int64_t num_targets, F1uxTensor* d_logits);
+
+F1UX_API void*       f1ux_sgd_create(float lr, float momentum);
+F1UX_API void        f1ux_sgd_step(void* opt, F1uxTensor* const* params, int64_t num_params);
+F1UX_API void        f1ux_sgd_set_lr(void* opt, float lr);
+F1UX_API void        f1ux_sgd_destroy(void* opt);
+
+F1UX_API void*       f1ux_adamw_create(float lr, float beta1, float beta2, float eps, float weight_decay);
+F1UX_API void        f1ux_adamw_step(void* opt, F1uxTensor* const* params, int64_t num_params);
+F1UX_API void        f1ux_adamw_set_lr(void* opt, float lr);
+F1UX_API void        f1ux_adamw_destroy(void* opt);
+
+F1UX_API float       f1ux_clip_grad_norm(F1uxTensor* const* params, int64_t num_params, float max_norm);
+F1UX_API float       f1ux_cosine_annealing_lr(int64_t step, int64_t total_steps, float max_lr, float min_lr);
+
+F1UX_API void        f1ux_xavier_uniform(F1uxTensor* tensor, int64_t fan_in, int64_t fan_out);
+F1UX_API void        f1ux_kaiming_normal(F1uxTensor* tensor, int64_t fan_in);
+F1UX_API bool        f1ux_save_safetensors(const char* path, const F1uxStr* names,
+                                           F1uxTensor* const* tensors, int64_t count);
+F1UX_API bool        f1ux_load_safetensors_into(const char* path, const char* tensor_name, F1uxTensor* dst);
+
+/* Zero-alloc In-place / Destination-passing API & GPU Sync */
+F1UX_API void        f1ux_rms_norm_into(const F1uxTensor* x, const F1uxTensor* weight, float eps, F1uxTensor* out);
+F1UX_API void        f1ux_silu_inplace(F1uxTensor* x);
+F1UX_API void        f1ux_silu_mul_into(const F1uxTensor* gate, const F1uxTensor* up, F1uxTensor* out);
+F1UX_API void        f1ux_tensor_add_inplace(F1uxTensor* a, const F1uxTensor* b);
+F1UX_API void        f1ux_tensor_mul_inplace(F1uxTensor* a, const F1uxTensor* b);
+F1UX_API void        f1ux_rope_inplace(F1uxTensor* x, int64_t pos, float theta);
+F1UX_API void        f1ux_rope_neox_inplace(F1uxTensor* x, int64_t pos, float theta);
+F1UX_API void        f1ux_softmax_rows_inplace(F1uxTensor* x);
+F1UX_API void        f1ux_matmul_q8_0_into(const F1uxTensor* a, const void* b_data, int64_t b_bytes,
+                                           int64_t out_features, F1uxTensor* out);
+F1UX_API void        f1ux_matmul_q4_k_into(const F1uxTensor* a, const void* b_data, int64_t b_bytes,
+                                           int64_t out_features, F1uxTensor* out);
+F1UX_API void        f1ux_matmul_q6_k_into(const F1uxTensor* a, const void* b_data, int64_t b_bytes,
+                                           int64_t out_features, F1uxTensor* out);
+F1UX_API void        f1ux_attention_step_into(const F1uxTensor* q, const F1uxTensor* k_cache, const F1uxTensor* v_cache,
+                                              int64_t pos, int64_t num_q_heads, int64_t num_kv_heads,
+                                              int64_t head_dim, F1uxTensor* out);
+F1UX_API void        f1ux_ml_gpu_sync(void);
+F1UX_API void        f1ux_ml_to_cpu(F1uxTensor* tensor);
 
 /* ============================================================================
  * 4. rt_gfx: Sokol-окно, батч-рендерер 2D/UI, 3D-камера/меши и ввод
@@ -486,6 +556,18 @@ F1UX_API bool      f1ux_file_exists(const char* path);
 F1UX_API F1uxStr   f1ux_read_entire_file(const char* path, F1uxArena* arena);
 F1UX_API bool      f1ux_write_entire_file(const char* path, const void* data, int64_t size_bytes);
 F1UX_API void      f1ux_free_file_str(F1uxStr s);
+
+typedef struct F1uxMappedFile {
+    const uint8_t* data;
+    int64_t        size;
+    void*          _impl_file;
+    void*          _impl_map;
+} F1uxMappedFile;
+
+F1UX_API F1uxMappedFile* f1ux_mmap_open(const char* path);
+F1UX_API void            f1ux_mmap_close(F1uxMappedFile* mf);
+F1UX_API const void*     f1ux_mmap_data(const F1uxMappedFile* mf);
+F1UX_API int64_t         f1ux_mmap_size(const F1uxMappedFile* mf);
 
 /* Терминальный ввод (Python-style input + C++ cin-style token readers) */
 F1UX_API F1uxStr   f1ux_io_input(const char* prompt);

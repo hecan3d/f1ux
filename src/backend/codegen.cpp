@@ -1930,6 +1930,8 @@ private:
                     mc->kind        = Expr::Kind::MethodCall;
                     mc->op          = fld.text;
                     mc->line        = fld.line;
+                    mc->col         = fld.col;
+                    mc->len         = std::max(1, static_cast<int>(fld.text.size()));
                     mc->lhs         = std::move(expr);
                     mc->args        = std::move(args);
                     mc->arg_names   = std::move(arg_names);
@@ -1940,6 +1942,8 @@ private:
                     access->kind = Expr::Kind::Unary;
                     access->op   = "." + fld.text;
                     access->line = fld.line;
+                    access->col  = fld.col;
+                    access->len  = std::max(1, static_cast<int>(fld.text.size()));
                     access->lhs  = std::move(expr);
                     expr = std::move(access);
                 }
@@ -2133,6 +2137,8 @@ private:
                 e->kind      = Expr::Kind::Call;
                 e->str_val   = id.text;
                 e->line      = id.line;
+                e->col       = id.col;
+                e->len       = std::max(1, static_cast<int>(id.text.size()));
                 e->args      = std::move(args);
                 e->arg_names = std::move(arg_names);
                 return e;
@@ -2142,6 +2148,8 @@ private:
             e->kind    = Expr::Kind::Var;
             e->str_val = id.text;
             e->line    = id.line;
+            e->col     = id.col;
+            e->len     = std::max(1, static_cast<int>(id.text.size()));
             return e;
         }
 
@@ -4023,7 +4031,7 @@ private:
 
             case Stmt::Kind::Break:
                 if (loop_labels_.empty()) {
-                    err = "'break' outside loop at line " + std::to_string(st.line);
+                    err = diag_err("E004", st.line, st.col, 5, "'break' outside loop");
                     return false;
                 }
                 if (!loop_defer_depths_.empty()) {
@@ -4034,7 +4042,7 @@ private:
 
             case Stmt::Kind::Continue:
                 if (loop_labels_.empty()) {
-                    err = "'continue' outside loop at line " + std::to_string(st.line);
+                    err = diag_err("E004", st.line, st.col, 8, "'continue' outside loop");
                     return false;
                 }
                 if (!loop_defer_depths_.empty()) {
@@ -4247,7 +4255,8 @@ private:
                         body_os_ << "    lea rax, [rip + " << mangle_sym(e.str_val) << "]\n";
                         return true;
                     }
-                    err = "Undeclared identifier '" + e.str_val + "' at line " + std::to_string(e.line);
+                    err = diag_err("E004", e.line, e.col, std::max(1, e.len),
+                                   "Undeclared identifier '" + e.str_val + "'");
                     return false;
                 }
                 const LocalVar& v = it->second;
@@ -4448,7 +4457,8 @@ private:
                     body_os_ << "    lea rax, [rip + " << ait->second << "]\n";
                     return true;
                 }
-                err = "Unknown variable '" + e.str_val + "' at line " + std::to_string(e.line);
+                err = diag_err("E004", e.line, e.col, std::max(1, e.len),
+                               "Unknown variable '" + e.str_val + "'");
                 return false;
             }
             body_os_ << "    lea rax, [rbp - " << it->second.rbp_offset << "]\n";
@@ -4503,10 +4513,12 @@ private:
                 if (foff != 0) body_os_ << "    add rax, " << foff << "\n";
                 return true;
             }
-            err = "Unknown field '" + fname + "' at line " + std::to_string(e.line);
+            err = diag_err("E004", e.line, e.col, std::max(1, e.len),
+                           "Unknown field '" + fname + "'");
             return false;
         }
-        err = "Expression is not an assignable lvalue at line " + std::to_string(e.line);
+        err = diag_err("E004", e.line, e.col, std::max(1, e.len),
+                       "Expression is not an assignable lvalue");
         return false;
     }
 
@@ -5779,7 +5791,8 @@ private:
                           false, F1uxType::make(TypeKind::Void), 0);
             return true;
         }
-        err = "Unknown method '" + e.op + "' at line " + std::to_string(e.line);
+        err = diag_err("E004", e.line, e.col, std::max(1, e.len),
+                       "Unknown method '" + e.op + "'");
         if (e.lhs->kind == Expr::Kind::Var) {
             const std::string& ns = e.lhs->str_val;
             if (ns == "io" || ns == "mem" || ns == "json" || ns == "net" ||
@@ -6087,7 +6100,8 @@ private:
 
         auto sig_it = fn_sigs_.find(target_fn);
         if (sig_it == fn_sigs_.end()) {
-            err = "Call to undeclared function '" + e.str_val + "' at line " + std::to_string(e.line);
+            err = diag_err("E004", e.line, e.col, std::max(1, e.len),
+                           "Call to undeclared function '" + e.str_val + "'");
             return false;
         }
         const FnSig& sig = sig_it->second;

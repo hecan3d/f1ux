@@ -2564,11 +2564,20 @@ struct LayoutEngineState {
     std::vector<LayoutNode>      nodes;
     std::vector<int>             stack;
     std::vector<LayoutPrevEntry> prev_rects;
+    std::vector<uint64_t>        id_stack;
     uint64_t                     hot_id = 0;
     uint64_t                     active_id = 0;
 };
 
 LayoutEngineState g_layout;
+
+uint64_t layout_hash_id(const char* s) {
+    uint64_t h = fnv1a_hash(s);
+    for (uint64_t v : g_layout.id_stack) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h;
+}
 
 float layout_measure_text(const char* txt, float size) {
     if (!txt || !*txt) return 0.0f;
@@ -2843,7 +2852,7 @@ bool gfx_button(const char* id, const char* text) {
     const F1uxStyle& st = g_gfx.ui.style;
     const char* id_str = id ? id : (text ? text : "btn");
     const char* txt    = text ? text : "Button";
-    const uint64_t hid = fnv1a_hash(id_str);
+    const uint64_t hid = layout_hash_id(id_str);
 
     LayoutRect prev;
     bool hovered = false;
@@ -2883,7 +2892,7 @@ bool gfx_slider_float(const char* id, const char* label, float* value_ptr, float
     const F1uxStyle& st = g_gfx.ui.style;
     const char* id_str = id ? id : (label ? label : "slider_f");
     const char* lbl    = label ? label : "Value";
-    const uint64_t hid = fnv1a_hash(id_str);
+    const uint64_t hid = layout_hash_id(id_str);
 
     LayoutRect prev;
     bool hovered = false;
@@ -2931,7 +2940,7 @@ bool gfx_slider_int(const char* id, const char* label, int32_t* value_ptr, int32
     const F1uxStyle& st = g_gfx.ui.style;
     const char* id_str = id ? id : (label ? label : "slider_i");
     const char* lbl    = label ? label : "Value";
-    const uint64_t hid = fnv1a_hash(id_str);
+    const uint64_t hid = layout_hash_id(id_str);
 
     LayoutRect prev;
     bool hovered = false;
@@ -2979,7 +2988,7 @@ bool gfx_checkbox(const char* id, const char* label, bool* checked_ptr) {
     const F1uxStyle& st = g_gfx.ui.style;
     const char* id_str = id ? id : (label ? label : "checkbox");
     const char* lbl    = label ? label : "";
-    const uint64_t hid = fnv1a_hash(id_str);
+    const uint64_t hid = layout_hash_id(id_str);
 
     LayoutRect prev;
     bool hovered = false;
@@ -3013,6 +3022,16 @@ void gfx_progressbar(float progress, float height) {
     n.min_w = 180.0f;
     n.min_h = (height > 0.0f) ? height : 14.0f;
     layout_push_leaf(std::move(n));
+}
+
+void gfx_push_id(int64_t id) {
+    g_layout.id_stack.push_back(static_cast<uint64_t>(id));
+}
+
+void gfx_pop_id(void) {
+    if (!g_layout.id_stack.empty()) {
+        g_layout.id_stack.pop_back();
+    }
 }
 
 } // extern "C"

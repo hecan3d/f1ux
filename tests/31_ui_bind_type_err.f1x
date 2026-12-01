@@ -1,0 +1,11 @@
+# EXPECT_FAIL: Error[E004]
+import gfx
+
+ui BadSlider(flag: *bool) {
+    col(padding: 8) {
+        slider("Invalid", bind: flag, min: 0, max: 10)
+    }
+}
+
+fn main() -> i32:
+    return 0

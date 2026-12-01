@@ -1,0 +1,39 @@
+import gfx
+
+fn on_generate_clicked():
+    print("Generate clicked!")
+
+fn on_preset_clicked():
+    print("Preset clicked!")
+
+ui SettingsPanel(steps: *int, cfg: *float, running: *bool, progress: float) {
+    col(padding: 12, gap: 8, bg: 0x1E1E24FF) {
+        label("Model Parameters", size: 18, color: 0xFFFFFFFF)
+        row(gap: 10) {
+            slider("Steps", bind: steps, min: 1, max: 50)
+            slider("CFG", bind: cfg, min: 1.0, max: 15.0)
+        }
+        checkbox("Enable FP16", bind: running)
+        progressbar(value: progress, height: 6)
+        if (progress >= 1.0) {
+            button("Generate", on_click: on_generate_clicked)
+        }
+        row(gap: 6, bg: 0x262834FF, padding: 6) {
+            for i in 0..3 {
+                button("Preset", on_click: on_preset_clicked)
+            }
+        }
+    }
+}
+
+fn main() -> i32:
+    let mut steps: i32 = 20
+    let mut cfg: f32 = 7.5
+    let mut running: bool = true
+    let mut progress: f32 = 1.0
+
+    for frame in 0..2:
+        SettingsPanel(&steps, &cfg, &running, progress)
+
+    print("UI MARKUP DEMO PASSED: steps=", steps, "cfg=", cfg, "running=", running)
+    return 0

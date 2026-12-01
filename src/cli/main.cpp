@@ -139,14 +139,16 @@ bool expr_uses_gfx(const f1ux::Expr* e) {
     }
     if (e->kind == f1ux::Expr::Kind::Call || e->kind == f1ux::Expr::Kind::Var) {
         const std::string& n = e->str_val;
-        if (n.rfind("f1ux_gfx_", 0) == 0 || n.rfind("f1ux_draw_", 0) == 0 ||
+        if (n.rfind("f1ux_gfx_", 0) == 0 || n.rfind("gfx_", 0) == 0 ||
+            n.rfind("f1ux_draw_", 0) == 0 ||
             n.rfind("f1ux_ui_", 0) == 0 || n.rfind("f1ux_begin_", 0) == 0 ||
             n.rfind("f1ux_end_", 0) == 0 || n.rfind("f1ux_key_", 0) == 0 ||
             n.rfind("f1ux_mouse_", 0) == 0 || n == "f1ux_delta_time" ||
             n == "f1ux_elapsed_time" || n == "f1ux_fps" || n == "f1ux_load_obj" ||
             n == "f1ux_unload_mesh" || n == "f1ux_set_cursor_locked" ||
             n == "f1ux_is_cursor_locked" || n == "f1ux_screen_width" ||
-            n == "f1ux_screen_height" || n == "f1ux_color") {
+            n == "f1ux_screen_height" || n == "f1ux_color" ||
+            n == "f1ux_color_hex") {
             return true;
         }
     }

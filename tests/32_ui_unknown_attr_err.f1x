@@ -1,0 +1,11 @@
+# EXPECT_FAIL: Error[E004]
+import gfx
+
+ui BadAttr(steps: *int) {
+    col(padding: 8, unknown_prop: 123) {
+        label("Hello")
+    }
+}
+
+fn main() -> i32:
+    return 0

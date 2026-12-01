@@ -197,12 +197,13 @@ enum class TokKind {
     StrLit,
     LParen, RParen,
     LBracket, RBracket,
+    LBrace, RBrace,
     Comma, Colon, Dot, DotDot, DotDotEq, Arrow, Ellipsis,
     Assign, PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
     Plus, Minus, Star, StarStar, Slash, Percent, At,
     Eq, Neq, Lt, Le, Gt, Ge, Shl, Shr,
     Amp, Pipe, Caret, Tilde, Bang,
-    KwFn, KwDef, KwInline, KwStruct, KwEnum, KwMatch, KwDefer, KwAsm, KwExtern, KwImport, KwLet, KwConst,
+    KwFn, KwDef, KwUi, KwInline, KwStruct, KwEnum, KwMatch, KwDefer, KwAsm, KwExtern, KwImport, KwLet, KwConst,
     KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn, KwRange, KwStep,
     KwBreak, KwContinue, KwPass, KwReturn,
     KwAnd, KwOr, KwNot, KwTrue, KwFalse, KwAs
@@ -222,6 +223,7 @@ struct Token {
 TokKind lookup_keyword(const std::string& id) {
     if (id == "fn")       return TokKind::KwFn;
     if (id == "def")      return TokKind::KwDef;
+    if (id == "ui")       return TokKind::KwUi;
     if (id == "inline")   return TokKind::KwInline;
     if (id == "struct")   return TokKind::KwStruct;
     if (id == "enum")     return TokKind::KwEnum;
@@ -501,6 +503,8 @@ bool lex_source(const std::string& src,
             case ')': paren_depth = std::max(0, paren_depth - 1); out_tokens.push_back({TokKind::RParen, ")", 0, 0.0, false, {}, ln}); break;
             case '[': ++paren_depth; out_tokens.push_back({TokKind::LBracket, "[", 0, 0.0, false, {}, ln}); break;
             case ']': paren_depth = std::max(0, paren_depth - 1); out_tokens.push_back({TokKind::RBracket, "]", 0, 0.0, false, {}, ln}); break;
+            case '{': ++paren_depth; out_tokens.push_back({TokKind::LBrace, "{", 0, 0.0, false, {}, ln}); break;
+            case '}': paren_depth = std::max(0, paren_depth - 1); out_tokens.push_back({TokKind::RBrace, "}", 0, 0.0, false, {}, ln}); break;
             case ',': out_tokens.push_back({TokKind::Comma,   ",", 0, 0.0, false, {}, ln}); break;
             case ':': out_tokens.push_back({TokKind::Colon,   ":", 0, 0.0, false, {}, ln}); break;
             case '.': out_tokens.push_back({TokKind::Dot,     ".", 0, 0.0, false, {}, ln}); break;
@@ -676,6 +680,14 @@ public:
                     return false;
                 }
                 mod.functions.push_back(std::move(fn));
+            } else if (match(TokKind::KwUi)) {
+                FnDecl fn;
+                fn.is_exported  = attr_exported;
+                fn.section_name = attr_section;
+                if (!parse_ui_decl(fn, err)) {
+                    return false;
+                }
+                mod.functions.push_back(std::move(fn));
             } else {
                 err = error_at("Unexpected top-level token '" + peek().text + "'");
                 return false;
@@ -724,6 +736,12 @@ private:
     }
 
     bool parse_type(F1uxType& out, std::string& err) {
+        if (match(TokKind::Star)) {
+            F1uxType inner;
+            if (!parse_type(inner, err)) return false;
+            out = F1uxType::make_ptr(inner);
+            return true;
+        }
         if (!check(TokKind::Ident)) {
             err = error_at("Expected type name");
             return false;
@@ -751,13 +769,13 @@ private:
         if (name == "void")  { out = F1uxType::make(TypeKind::Void); return true; }
         if (name == "i8")    { out = F1uxType::make(TypeKind::I8);   return true; }
         if (name == "i16")   { out = F1uxType::make(TypeKind::I16);  return true; }
-        if (name == "i32")   { out = F1uxType::make(TypeKind::I32);  return true; }
+        if (name == "i32" || name == "int")   { out = F1uxType::make(TypeKind::I32);  return true; }
         if (name == "i64")   { out = F1uxType::make(TypeKind::I64);  return true; }
         if (name == "u8")    { out = F1uxType::make(TypeKind::U8);   return true; }
         if (name == "u16")   { out = F1uxType::make(TypeKind::U16);  return true; }
         if (name == "u32")   { out = F1uxType::make(TypeKind::U32);  return true; }
         if (name == "u64")   { out = F1uxType::make(TypeKind::U64);  return true; }
-        if (name == "f32")   { out = F1uxType::make(TypeKind::F32);  return true; }
+        if (name == "f32" || name == "float") { out = F1uxType::make(TypeKind::F32);  return true; }
         if (name == "f64")   { out = F1uxType::make(TypeKind::F64);  return true; }
         if (name == "bool")  { out = F1uxType::make(TypeKind::Bool); return true; }
         if (name == "str")   { out = F1uxType::make(TypeKind::Str);  return true; }
@@ -1142,6 +1160,496 @@ private:
         }
         match(TokKind::Dedent);
         return true;
+    }
+
+    static std::unique_ptr<Expr> make_ui_f32(double v, int ln) {
+        auto e = std::make_unique<Expr>();
+        e->kind = Expr::Kind::FloatLit;
+        e->float_val = v;
+        e->has_suffix = true;
+        e->lit_type = F1uxType::make(TypeKind::F32);
+        e->line = ln;
+        return e;
+    }
+
+    static std::unique_ptr<Expr> make_ui_str(const std::string& s, int ln) {
+        auto e = std::make_unique<Expr>();
+        e->kind = Expr::Kind::StrLit;
+        e->str_val = s;
+        e->line = ln;
+        return e;
+    }
+
+    static std::unique_ptr<Expr> make_ui_call(const std::string& fn,
+                                              std::vector<std::unique_ptr<Expr>> args,
+                                              int ln, int col = 1) {
+        auto e = std::make_unique<Expr>();
+        e->kind = Expr::Kind::Call;
+        e->str_val = fn;
+        e->args = std::move(args);
+        e->line = ln;
+        e->col = col;
+        e->len = static_cast<int>(fn.size());
+        return e;
+    }
+
+    static std::unique_ptr<Stmt> make_ui_expr_stmt(std::unique_ptr<Expr> expr, int ln) {
+        auto st = std::make_unique<Stmt>();
+        st->kind = Stmt::Kind::ExprStmt;
+        st->expr = std::move(expr);
+        st->line = ln;
+        return st;
+    }
+
+    static std::unique_ptr<Expr> ui_lower_color(std::unique_ptr<Expr> raw, int ln) {
+        if (!raw) {
+            auto z = std::make_unique<Expr>();
+            z->kind = Expr::Kind::IntLit;
+            z->int_val = 0;
+            z->line = ln;
+            std::vector<std::unique_ptr<Expr>> ca;
+            ca.push_back(std::move(z));
+            return make_ui_call("f1ux_color_hex", std::move(ca), ln);
+        }
+        if (raw->kind == Expr::Kind::IntLit) {
+            std::vector<std::unique_ptr<Expr>> ca;
+            ca.push_back(std::move(raw));
+            return make_ui_call("f1ux_color_hex", std::move(ca), ln);
+        }
+        return raw;
+    }
+
+    static bool ui_infer_bind_pointee(const Expr& e,
+                                      const std::unordered_map<std::string, F1uxType>& ui_locals,
+                                      F1uxType& out_pointee) {
+        if (e.kind == Expr::Kind::Var) {
+            auto it = ui_locals.find(e.str_val);
+            if (it != ui_locals.end() && it->second.kind == TypeKind::Ptr && it->second.pointee) {
+                out_pointee = *it->second.pointee;
+                return true;
+            }
+            return false;
+        }
+        if (e.kind == Expr::Kind::Unary && e.op == "&" && e.lhs && e.lhs->kind == Expr::Kind::Var) {
+            auto it = ui_locals.find(e.lhs->str_val);
+            if (it != ui_locals.end()) {
+                out_pointee = it->second;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool parse_ui_args(const std::string& tag,
+                       std::vector<std::pair<std::string, std::unique_ptr<Expr>>>& out_args,
+                       std::string& err) {
+        if (!match(TokKind::LParen)) {
+            err = error_at("Expected '(' after UI element '" + tag + "'");
+            return false;
+        }
+        skip_newlines();
+        if (!check(TokKind::RParen)) {
+            do {
+                skip_newlines();
+                std::string aname;
+                if (check(TokKind::Ident) && peek(1).kind == TokKind::Colon) {
+                    aname = advance().text;
+                    advance();
+                }
+                auto val = parse_expr(err);
+                if (!val) return false;
+                out_args.emplace_back(std::move(aname), std::move(val));
+                skip_newlines();
+            } while (match(TokKind::Comma));
+        }
+        skip_newlines();
+        if (!match(TokKind::RParen)) {
+            err = error_at("Expected ')' after attributes of '" + tag + "'");
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_ui_block(std::vector<std::unique_ptr<Stmt>>& out_stmts,
+                        std::unordered_map<std::string, F1uxType>& ui_locals,
+                        int loop_depth,
+                        std::string& err) {
+        if (!match(TokKind::LBrace)) {
+            err = error_at("Expected '{' to start UI block");
+            return false;
+        }
+        while (!at_end() && !check(TokKind::RBrace)) {
+            skip_newlines();
+            if (check(TokKind::RBrace)) break;
+            if (!parse_ui_stmt(out_stmts, ui_locals, loop_depth, err)) return false;
+        }
+        if (!match(TokKind::RBrace)) {
+            err = error_at("Expected '}' to close UI block");
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_ui_stmt(std::vector<std::unique_ptr<Stmt>>& out_stmts,
+                       std::unordered_map<std::string, F1uxType>& ui_locals,
+                       int loop_depth,
+                       std::string& err) {
+        if (match(TokKind::KwIf)) {
+            const int ln = tokens_[pos_ - 1].line;
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::If;
+            st->line = ln;
+            st->expr = parse_expr(err);
+            if (!st->expr) return false;
+            skip_newlines();
+            if (!parse_ui_block(st->body, ui_locals, loop_depth, err)) return false;
+            skip_newlines();
+            if (match(TokKind::KwElse)) {
+                skip_newlines();
+                if (check(TokKind::KwIf)) {
+                    if (!parse_ui_stmt(st->else_body, ui_locals, loop_depth, err)) return false;
+                } else {
+                    if (!parse_ui_block(st->else_body, ui_locals, loop_depth, err)) return false;
+                }
+            }
+            out_stmts.push_back(std::move(st));
+            return true;
+        }
+
+        if (match(TokKind::KwFor)) {
+            const int ln = tokens_[pos_ - 1].line;
+            const bool has_paren = match(TokKind::LParen);
+            if (!check(TokKind::Ident)) {
+                err = error_at("Expected loop variable name after 'for'");
+                return false;
+            }
+            auto st = std::make_unique<Stmt>();
+            st->kind = Stmt::Kind::ForRange;
+            st->line = ln;
+            st->var_name = advance().text;
+            if (!match(TokKind::KwIn)) {
+                err = error_at("Expected 'in' after loop variable");
+                return false;
+            }
+            st->range_start = parse_expr(err);
+            if (!st->range_start) return false;
+            if (match(TokKind::DotDotEq)) {
+                st->range_inclusive = true;
+            } else if (!match(TokKind::DotDot)) {
+                err = error_at("Expected '..' or '..=' in UI for loop");
+                return false;
+            }
+            st->range_end = parse_expr(err);
+            if (!st->range_end) return false;
+            if (has_paren && !match(TokKind::RParen)) {
+                err = error_at("Expected ')' after for range");
+                return false;
+            }
+            skip_newlines();
+
+            auto saved_locals = ui_locals;
+            ui_locals[st->var_name] = F1uxType::make(TypeKind::I64);
+
+            auto push_var = std::make_unique<Expr>();
+            push_var->kind = Expr::Kind::Var;
+            push_var->str_val = st->var_name;
+            push_var->line = ln;
+            std::vector<std::unique_ptr<Expr>> pa;
+            pa.push_back(std::move(push_var));
+            st->body.push_back(make_ui_expr_stmt(make_ui_call("gfx_push_id", std::move(pa), ln), ln));
+
+            if (!parse_ui_block(st->body, ui_locals, loop_depth + 1, err)) {
+                ui_locals = std::move(saved_locals);
+                return false;
+            }
+            ui_locals = std::move(saved_locals);
+            st->body.push_back(make_ui_expr_stmt(make_ui_call("gfx_pop_id", {}, ln), ln));
+            out_stmts.push_back(std::move(st));
+            return true;
+        }
+
+        if (!check(TokKind::Ident)) {
+            err = error_at("Expected UI element ('col', 'row', 'label', 'button', 'slider', 'checkbox', 'progressbar', 'if', 'for')");
+            return false;
+        }
+        const Token tag_tok = advance();
+        const std::string tag = tag_tok.text;
+        const int ln = tag_tok.line;
+        const int col = tag_tok.col;
+
+        std::vector<std::pair<std::string, std::unique_ptr<Expr>>> attrs;
+        if (!parse_ui_args(tag, attrs, err)) return false;
+
+        if (tag == "col" || tag == "row") {
+            std::unique_ptr<Expr> padding, gap, width, height, bg;
+            for (auto& [k, v] : attrs) {
+                if (k == "padding") padding = std::move(v);
+                else if (k == "gap") gap = std::move(v);
+                else if (k == "width" || k == "w") width = std::move(v);
+                else if (k == "height" || k == "h") height = std::move(v);
+                else if (k == "bg" || k == "bg_color") bg = std::move(v);
+                else {
+                    err = cur_mod_->diag
+                        ? cur_mod_->diag->format("E004", filename_, v->line, v->col, std::max(1, v->len),
+                                                 "Unknown attribute '" + k + "' in '" + tag + "'")
+                        : error_at("Unknown attribute '" + k + "' in '" + tag + "'");
+                    return false;
+                }
+            }
+            if (!padding) padding = make_ui_f32(0.0, ln);
+            if (!gap) gap = make_ui_f32(0.0, ln);
+            if (!width) width = make_ui_f32(0.0, ln);
+            if (!height) height = make_ui_f32(0.0, ln);
+            bg = ui_lower_color(std::move(bg), ln);
+
+            std::vector<std::unique_ptr<Expr>> b_args;
+            b_args.push_back(std::move(padding));
+            b_args.push_back(std::move(gap));
+            b_args.push_back(std::move(width));
+            b_args.push_back(std::move(height));
+            b_args.push_back(std::move(bg));
+            out_stmts.push_back(make_ui_expr_stmt(
+                make_ui_call(tag == "col" ? "gfx_begin_col" : "gfx_begin_row", std::move(b_args), ln, col), ln));
+
+            skip_newlines();
+            if (!parse_ui_block(out_stmts, ui_locals, loop_depth, err)) return false;
+            out_stmts.push_back(make_ui_expr_stmt(
+                make_ui_call(tag == "col" ? "gfx_end_col" : "gfx_end_row", {}, ln, col), ln));
+            return true;
+        }
+
+        if (tag == "label") {
+            std::unique_ptr<Expr> text, size, color;
+            for (auto& [k, v] : attrs) {
+                if (k.empty() && !text) text = std::move(v);
+                else if (k == "text") text = std::move(v);
+                else if (k == "size") size = std::move(v);
+                else if (k == "color") color = std::move(v);
+                else {
+                    err = error_at("Unknown attribute '" + k + "' in 'label'");
+                    return false;
+                }
+            }
+            if (!text) {
+                err = error_at("'label' requires text");
+                return false;
+            }
+            if (!size) size = make_ui_f32(16.0, ln);
+            if (!color) {
+                auto c = std::make_unique<Expr>();
+                c->kind = Expr::Kind::IntLit;
+                c->int_val = 0xEBF0FAFFLL;
+                c->line = ln;
+                color = ui_lower_color(std::move(c), ln);
+            } else {
+                color = ui_lower_color(std::move(color), ln);
+            }
+            std::vector<std::unique_ptr<Expr>> args;
+            args.push_back(std::move(text));
+            args.push_back(std::move(size));
+            args.push_back(std::move(color));
+            out_stmts.push_back(make_ui_expr_stmt(make_ui_call("gfx_label", std::move(args), ln, col), ln));
+            return true;
+        }
+
+        if (tag == "button") {
+            std::unique_ptr<Expr> text, on_click, id_expr;
+            for (auto& [k, v] : attrs) {
+                if (k.empty() && !text) text = std::move(v);
+                else if (k == "text") text = std::move(v);
+                else if (k == "on_click") on_click = std::move(v);
+                else if (k == "id") id_expr = std::move(v);
+                else {
+                    err = error_at("Unknown attribute '" + k + "' in 'button'");
+                    return false;
+                }
+            }
+            if (!text) {
+                err = error_at("'button' requires label text");
+                return false;
+            }
+            if (!on_click || on_click->kind != Expr::Kind::Var) {
+                err = error_at("'button' requires 'on_click: <fn_name>'");
+                return false;
+            }
+            if (!id_expr) {
+                std::string auto_id = "__ui_btn_" + filename_ + ":" + std::to_string(ln) + ":" + std::to_string(col);
+                if (text->kind == Expr::Kind::StrLit) auto_id += "_" + text->str_val;
+                id_expr = make_ui_str(auto_id, ln);
+            }
+            std::vector<std::unique_ptr<Expr>> b_args;
+            b_args.push_back(std::move(id_expr));
+            b_args.push_back(std::move(text));
+            auto btn_call = make_ui_call("gfx_button", std::move(b_args), ln, col);
+
+            auto if_st = std::make_unique<Stmt>();
+            if_st->kind = Stmt::Kind::If;
+            if_st->line = ln;
+            if_st->expr = std::move(btn_call);
+            if_st->body.push_back(make_ui_expr_stmt(
+                make_ui_call(on_click->str_val, {}, on_click->line, on_click->col), on_click->line));
+            out_stmts.push_back(std::move(if_st));
+            return true;
+        }
+
+        if (tag == "slider") {
+            std::unique_ptr<Expr> label, bind_e, min_e, max_e, id_expr;
+            for (auto& [k, v] : attrs) {
+                if (k.empty() && !label) label = std::move(v);
+                else if (k == "label") label = std::move(v);
+                else if (k == "bind") bind_e = std::move(v);
+                else if (k == "min") min_e = std::move(v);
+                else if (k == "max") max_e = std::move(v);
+                else if (k == "id") id_expr = std::move(v);
+                else {
+                    err = error_at("Unknown attribute '" + k + "' in 'slider'");
+                    return false;
+                }
+            }
+            if (!label || !bind_e) {
+                err = error_at("'slider' requires label and 'bind:' pointer");
+                return false;
+            }
+            F1uxType pt;
+            if (!ui_infer_bind_pointee(*bind_e, ui_locals, pt) ||
+                (pt.kind != TypeKind::I32 && pt.kind != TypeKind::F32)) {
+                err = cur_mod_->diag
+                    ? cur_mod_->diag->format("E004", filename_, bind_e->line, bind_e->col, std::max(1, bind_e->len),
+                                             "Type mismatch in 'slider' attribute 'bind': expected *int (*i32) or *float (*f32)")
+                    : error_at("Type mismatch in 'slider' attribute 'bind'");
+                return false;
+            }
+            const bool is_int = (pt.kind == TypeKind::I32);
+            if (!min_e) {
+                if (is_int) { min_e = std::make_unique<Expr>(); min_e->kind = Expr::Kind::IntLit; min_e->int_val = 0; min_e->line = ln; }
+                else min_e = make_ui_f32(0.0, ln);
+            }
+            if (!max_e) {
+                if (is_int) { max_e = std::make_unique<Expr>(); max_e->kind = Expr::Kind::IntLit; max_e->int_val = 100; max_e->line = ln; }
+                else max_e = make_ui_f32(1.0, ln);
+            }
+            if (!id_expr) {
+                std::string auto_id = "__ui_sld_" + filename_ + ":" + std::to_string(ln) + ":" + std::to_string(col);
+                if (label->kind == Expr::Kind::StrLit) auto_id += "_" + label->str_val;
+                id_expr = make_ui_str(auto_id, ln);
+            }
+            std::vector<std::unique_ptr<Expr>> s_args;
+            s_args.push_back(std::move(id_expr));
+            s_args.push_back(std::move(label));
+            s_args.push_back(std::move(bind_e));
+            s_args.push_back(std::move(min_e));
+            s_args.push_back(std::move(max_e));
+            out_stmts.push_back(make_ui_expr_stmt(
+                make_ui_call(is_int ? "gfx_slider_int" : "gfx_slider_float", std::move(s_args), ln, col), ln));
+            return true;
+        }
+
+        if (tag == "checkbox") {
+            std::unique_ptr<Expr> label, bind_e, id_expr;
+            for (auto& [k, v] : attrs) {
+                if (k.empty() && !label) label = std::move(v);
+                else if (k == "label") label = std::move(v);
+                else if (k == "bind") bind_e = std::move(v);
+                else if (k == "id") id_expr = std::move(v);
+                else {
+                    err = error_at("Unknown attribute '" + k + "' in 'checkbox'");
+                    return false;
+                }
+            }
+            if (!label || !bind_e) {
+                err = error_at("'checkbox' requires label and 'bind:' pointer");
+                return false;
+            }
+            F1uxType pt;
+            if (!ui_infer_bind_pointee(*bind_e, ui_locals, pt) || pt.kind != TypeKind::Bool) {
+                err = cur_mod_->diag
+                    ? cur_mod_->diag->format("E004", filename_, bind_e->line, bind_e->col, std::max(1, bind_e->len),
+                                             "Type mismatch in 'checkbox' attribute 'bind': expected *bool")
+                    : error_at("Type mismatch in 'checkbox' attribute 'bind': expected *bool");
+                return false;
+            }
+            if (!id_expr) {
+                std::string auto_id = "__ui_chk_" + filename_ + ":" + std::to_string(ln) + ":" + std::to_string(col);
+                if (label->kind == Expr::Kind::StrLit) auto_id += "_" + label->str_val;
+                id_expr = make_ui_str(auto_id, ln);
+            }
+            std::vector<std::unique_ptr<Expr>> c_args;
+            c_args.push_back(std::move(id_expr));
+            c_args.push_back(std::move(label));
+            c_args.push_back(std::move(bind_e));
+            out_stmts.push_back(make_ui_expr_stmt(make_ui_call("gfx_checkbox", std::move(c_args), ln, col), ln));
+            return true;
+        }
+
+        if (tag == "progressbar") {
+            std::unique_ptr<Expr> val_e, h_e;
+            for (auto& [k, v] : attrs) {
+                if (k.empty() && !val_e) val_e = std::move(v);
+                else if (k == "value" || k == "progress") val_e = std::move(v);
+                else if (k == "height" || k == "h") h_e = std::move(v);
+                else {
+                    err = error_at("Unknown attribute '" + k + "' in 'progressbar'");
+                    return false;
+                }
+            }
+            if (!val_e) {
+                err = error_at("'progressbar' requires 'value:'");
+                return false;
+            }
+            if (!h_e) h_e = make_ui_f32(14.0, ln);
+            std::vector<std::unique_ptr<Expr>> p_args;
+            p_args.push_back(std::move(val_e));
+            p_args.push_back(std::move(h_e));
+            out_stmts.push_back(make_ui_expr_stmt(make_ui_call("gfx_progressbar", std::move(p_args), ln, col), ln));
+            return true;
+        }
+
+        err = cur_mod_->diag
+            ? cur_mod_->diag->format("E004", filename_, ln, col, std::max(1, static_cast<int>(tag.size())),
+                                     "Unknown UI element '" + tag + "'")
+            : error_at("Unknown UI element '" + tag + "'");
+        return false;
+    }
+
+    bool parse_ui_decl(FnDecl& fn, std::string& err) {
+        if (!check(TokKind::Ident)) {
+            err = error_at("Expected UI component name");
+            return false;
+        }
+        const Token name_tok = advance();
+        fn.name = name_tok.text;
+        fn.line = name_tok.line;
+        fn.return_type = F1uxType::make(TypeKind::Void);
+
+        if (!match(TokKind::LParen)) {
+            err = error_at("Expected '(' after UI component name");
+            return false;
+        }
+        std::unordered_map<std::string, F1uxType> ui_locals;
+        if (!check(TokKind::RParen)) {
+            do {
+                if (!check(TokKind::Ident)) {
+                    err = error_at("Expected parameter name");
+                    return false;
+                }
+                ParamDecl p;
+                p.name = advance().text;
+                if (!match(TokKind::Colon)) {
+                    err = error_at("Expected ':' after parameter name");
+                    return false;
+                }
+                if (!parse_type(p.type, err)) return false;
+                ui_locals[p.name] = p.type;
+                fn.params.push_back(std::move(p));
+            } while (match(TokKind::Comma));
+        }
+        if (!match(TokKind::RParen)) {
+            err = error_at("Expected ')' after UI component parameters");
+            return false;
+        }
+        skip_newlines();
+        return parse_ui_block(fn.body, ui_locals, 0, err);
     }
 
     bool parse_fn_decl(FnDecl& fn, bool is_extern, const std::string& extern_lib, std::string& err) {
@@ -2805,6 +3313,9 @@ private:
         add("gfx_slider_int",          {ptr, ptr, ptr, i32, i32}, bl);
         add("gfx_checkbox",            {ptr, ptr, ptr},   bl);
         add("gfx_progressbar",         {f32, f32},        vd);
+        add("gfx_push_id",             {i64},             vd);
+        add("gfx_pop_id",              {},                vd);
+        add("f1ux_color_hex",          {F1uxType::make(TypeKind::U32)}, v4);
         add("f1ux_matmul_new",         {F1uxType::make_tensor({}), F1uxType::make_tensor({})},
                                        F1uxType::make_tensor({}));
         add("pow",                     {f64, f64},        f64);

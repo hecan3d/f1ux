@@ -499,6 +499,8 @@ F1UX_API bool      gfx_slider_float(const char* id, const char* label, float* va
 F1UX_API bool      gfx_slider_int(const char* id, const char* label, int32_t* value_ptr, int32_t min_val, int32_t max_val);
 F1UX_API bool      gfx_checkbox(const char* id, const char* label, bool* checked_ptr);
 F1UX_API void      gfx_progressbar(float progress, float height);
+F1UX_API void      gfx_push_id(int64_t id);
+F1UX_API void      gfx_pop_id(void);
 
 /* 3D-графика и загрузка .obj мешей */
 F1UX_API void      f1ux_begin_3d(const Camera3D* camera);

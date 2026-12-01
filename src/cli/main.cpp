@@ -574,10 +574,15 @@ int cmd_doc(const std::string& mod) {
         {"os", "Process args, env & shell",
          "  os.args() -> slice[str] | os.env(name: str) -> str | os.exit(code: i32)\n"
          "  f1ux_run_command(cmd: str) -> i32\n"},
-        {"gfx", "2D/3D Window & Sokol rendering",
+        {"gfx", "2D/3D Window, Sokol rendering & 2-pass UI Layout Engine",
          "  gfx.create_window(w: i32, h: i32, title: str) -> ptr\n"
          "  win.is_open() -> bool | win.clear(color: vec4) | win.present() | win.close()\n"
-         "  gfx.draw_text(win, text, x, y, size, color) | draw_rect | draw_circle | draw_line\n"},
+         "  gfx.draw_text(win, text, x, y, size, color) | draw_rect | draw_circle | draw_line\n"
+         "  Layout: gfx.begin_row(padding, gap, w, h, bg) / gfx.end_row()\n"
+         "          gfx.begin_col(padding, gap, w, h, bg) / gfx.end_col()\n"
+         "  Widgets: gfx.label(text, size, color) | gfx.button(id, text) -> bool\n"
+         "           gfx.slider_float(id, label, val_ptr, min, max) -> bool | gfx.slider_int(...)\n"
+         "           gfx.checkbox(id, label, checked_ptr) -> bool | gfx.progressbar(progress, h)\n"},
         {"input", "Keyboard & mouse state",
          "  input.is_key_down(key: i32) -> bool | is_key_pressed(key: i32) -> bool\n"
          "  input.mouse_pos() -> vec2 | input.is_mouse_down(btn: i32) -> bool\n"},

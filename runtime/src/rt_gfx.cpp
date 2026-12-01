@@ -2512,3 +2512,507 @@ bool f1ux_is_cursor_locked(void) {
 }
 
 } // extern "C"
+
+namespace {
+
+enum class LayoutKind : int {
+    Row = 0,
+    Col = 1,
+    Label = 2,
+    Button = 3,
+    SliderFloat = 4,
+    SliderInt = 5,
+    Checkbox = 6,
+    ProgressBar = 7
+};
+
+struct LayoutRect {
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+};
+
+struct LayoutNode {
+    LayoutKind kind = LayoutKind::Col;
+    uint64_t   id_hash = 0;
+    std::string text;
+    std::string label;
+    float      padding = 0.0f;
+    float      gap = 0.0f;
+    float      pref_w = 0.0f;
+    float      pref_h = 0.0f;
+    float      min_w = 0.0f;
+    float      min_h = 0.0f;
+    float      x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    F1uxColor  color{};
+    float      f_val = 0.0f;
+    float      f_min = 0.0f;
+    float      f_max = 1.0f;
+    int32_t    i_val = 0;
+    int32_t    i_min = 0;
+    int32_t    i_max = 1;
+    bool       b_val = false;
+    bool       hovered = false;
+    bool       active = false;
+    std::vector<int> children;
+};
+
+struct LayoutPrevEntry {
+    uint64_t   id_hash = 0;
+    LayoutRect rect{};
+};
+
+struct LayoutEngineState {
+    std::vector<LayoutNode>      nodes;
+    std::vector<int>             stack;
+    std::vector<LayoutPrevEntry> prev_rects;
+    uint64_t                     hot_id = 0;
+    uint64_t                     active_id = 0;
+};
+
+LayoutEngineState g_layout;
+
+float layout_measure_text(const char* txt, float size) {
+    if (!txt || !*txt) return 0.0f;
+    if (g_gfx.initialized) {
+        return f1ux_measure_text(txt, size);
+    }
+    return static_cast<float>(std::strlen(txt)) * size * 0.55f;
+}
+
+bool layout_find_prev_rect(uint64_t id_hash, LayoutRect& out) {
+    for (const auto& e : g_layout.prev_rects) {
+        if (e.id_hash == id_hash) {
+            out = e.rect;
+            return true;
+        }
+    }
+    return false;
+}
+
+void layout_store_prev_rect(uint64_t id_hash, float x, float y, float w, float h) {
+    for (auto& e : g_layout.prev_rects) {
+        if (e.id_hash == id_hash) {
+            e.rect = {x, y, w, h};
+            return;
+        }
+    }
+    g_layout.prev_rects.push_back({id_hash, {x, y, w, h}});
+}
+
+/* Pass 1: Bottom-up minimum size calculation */
+void layout_pass1_measure(int idx) {
+    LayoutNode& n = g_layout.nodes[static_cast<size_t>(idx)];
+    if (n.kind != LayoutKind::Row && n.kind != LayoutKind::Col) {
+        return;
+    }
+    float total_w = 0.0f;
+    float total_h = 0.0f;
+    const size_t cnt = n.children.size();
+    for (size_t i = 0; i < cnt; ++i) {
+        const int ch_idx = n.children[i];
+        layout_pass1_measure(ch_idx);
+        const LayoutNode& ch = g_layout.nodes[static_cast<size_t>(ch_idx)];
+        if (n.kind == LayoutKind::Row) {
+            total_w += ch.min_w;
+            if (i + 1 < cnt) total_w += n.gap;
+            if (ch.min_h > total_h) total_h = ch.min_h;
+        } else {
+            total_h += ch.min_h;
+            if (i + 1 < cnt) total_h += n.gap;
+            if (ch.min_w > total_w) total_w = ch.min_w;
+        }
+    }
+    const float calc_w = total_w + 2.0f * n.padding;
+    const float calc_h = total_h + 2.0f * n.padding;
+    n.min_w = (n.pref_w > 0.0f) ? std::max(n.pref_w, calc_w) : calc_w;
+    n.min_h = (n.pref_h > 0.0f) ? std::max(n.pref_h, calc_h) : calc_h;
+}
+
+/* Pass 2: Top-down position assignment and rendering */
+void layout_pass2_arrange_and_draw(int idx, float x, float y, float avail_w, float avail_h) {
+    LayoutNode& n = g_layout.nodes[static_cast<size_t>(idx)];
+    n.x = x;
+    n.y = y;
+    n.w = (n.pref_w > 0.0f) ? n.pref_w : std::max(n.min_w, avail_w);
+    n.h = (n.pref_h > 0.0f) ? n.pref_h : n.min_h;
+
+    if (n.kind == LayoutKind::Row || n.kind == LayoutKind::Col) {
+        if (n.color.a > 0.001f) {
+            const F1uxStyle& st = g_gfx.ui.style;
+            f1ux_draw_rect_rounded(n.x, n.y, n.w, n.h, st.border_radius, n.color);
+        }
+        float cx = n.x + n.padding;
+        float cy = n.y + n.padding;
+        const float inner_w = std::max(0.0f, n.w - 2.0f * n.padding);
+        const float inner_h = std::max(0.0f, n.h - 2.0f * n.padding);
+
+        for (size_t i = 0; i < n.children.size(); ++i) {
+            const int ch_idx = n.children[i];
+            const LayoutNode& ch = g_layout.nodes[static_cast<size_t>(ch_idx)];
+            if (n.kind == LayoutKind::Row) {
+                const float cw = (ch.pref_w > 0.0f) ? ch.pref_w : ch.min_w;
+                const float ch_h = (ch.pref_h > 0.0f) ? ch.pref_h : std::max(ch.min_h, inner_h);
+                layout_pass2_arrange_and_draw(ch_idx, cx, cy, cw, ch_h);
+                cx += g_layout.nodes[static_cast<size_t>(ch_idx)].w + n.gap;
+            } else {
+                const float cw = (ch.pref_w > 0.0f) ? ch.pref_w : std::max(ch.min_w, inner_w);
+                const float ch_h = (ch.pref_h > 0.0f) ? ch.pref_h : ch.min_h;
+                layout_pass2_arrange_and_draw(ch_idx, cx, cy, cw, ch_h);
+                cy += g_layout.nodes[static_cast<size_t>(ch_idx)].h + n.gap;
+            }
+        }
+        return;
+    }
+
+    ensure_ui_style_init();
+    const F1uxStyle& st = g_gfx.ui.style;
+    if (n.id_hash != 0) {
+        layout_store_prev_rect(n.id_hash, n.x, n.y, n.w, n.h);
+    }
+
+    switch (n.kind) {
+        case LayoutKind::Label: {
+            const float fsz = (n.f_val > 0.0f) ? n.f_val : st.font_size;
+            f1ux_draw_text(n.text.c_str(), n.x, n.y, fsz, n.color);
+            break;
+        }
+        case LayoutKind::Button: {
+            F1uxColor bg = st.button_color;
+            if (n.active) bg = st.button_active_color;
+            else if (n.hovered) bg = st.button_hover_color;
+            f1ux_draw_rect_rounded(n.x, n.y, n.w, n.h, st.border_radius, bg);
+            f1ux_draw_rect_outline(n.x, n.y, n.w, n.h, 1.0f, st.border_radius, st.border_color);
+            const float tw = layout_measure_text(n.text.c_str(), st.font_size);
+            const float tx = n.x + (n.w - tw) * 0.5f;
+            const float ty = n.y + (n.h - st.font_size) * 0.5f;
+            f1ux_draw_text(n.text.c_str(), tx, ty, st.font_size, st.text_color);
+            break;
+        }
+        case LayoutKind::SliderFloat:
+        case LayoutKind::SliderInt: {
+            char caption[192];
+            if (n.kind == LayoutKind::SliderFloat) {
+                std::snprintf(caption, sizeof(caption), "%s: %.2f", n.label.c_str(), n.f_val);
+            } else {
+                std::snprintf(caption, sizeof(caption), "%s: %d", n.label.c_str(), static_cast<int>(n.i_val));
+            }
+            f1ux_draw_text(caption, n.x, n.y, st.font_size * 0.9f, st.text_color);
+            const float track_y = n.y + st.font_size * 1.1f + 4.0f;
+            const float track_h = 8.0f;
+            const float knob_r  = 7.0f;
+            float t = 0.0f;
+            if (n.kind == LayoutKind::SliderFloat) {
+                const float span = std::max(1e-6f, n.f_max - n.f_min);
+                t = std::clamp((n.f_val - n.f_min) / span, 0.0f, 1.0f);
+            } else {
+                const float span = static_cast<float>(std::max<int32_t>(1, n.i_max - n.i_min));
+                t = std::clamp(static_cast<float>(n.i_val - n.i_min) / span, 0.0f, 1.0f);
+            }
+            const float fill_w = std::max(track_h, n.w * t);
+            const float knob_x = n.x + n.w * t;
+            const float knob_y = track_y + track_h * 0.5f;
+            f1ux_draw_rect_rounded(n.x, track_y, n.w, track_h, track_h * 0.5f, st.slider_track_color);
+            if (t > 0.0f) {
+                f1ux_draw_rect_rounded(n.x, track_y, fill_w, track_h, track_h * 0.5f, st.slider_fill_color);
+            }
+            f1ux_draw_circle(knob_x, knob_y, knob_r, n.active ? st.button_active_color : st.slider_knob_color);
+            break;
+        }
+        case LayoutKind::Checkbox: {
+            const float box_sz = st.font_size + 4.0f;
+            const float by = n.y + (n.h - box_sz) * 0.5f;
+            F1uxColor bg = n.b_val ? st.slider_fill_color : st.button_color;
+            if (n.hovered && !n.b_val) bg = st.button_hover_color;
+            f1ux_draw_rect_rounded(n.x, by, box_sz, box_sz, 4.0f, bg);
+            f1ux_draw_rect_outline(n.x, by, box_sz, box_sz, 1.0f, 4.0f, st.border_color);
+            if (n.b_val) {
+                f1ux_draw_rect_rounded(n.x + 4.0f, by + 4.0f, box_sz - 8.0f, box_sz - 8.0f, 2.0f, st.slider_knob_color);
+            }
+            f1ux_draw_text(n.label.c_str(), n.x + box_sz + 8.0f, n.y + (n.h - st.font_size) * 0.5f,
+                           st.font_size, st.text_color);
+            break;
+        }
+        case LayoutKind::ProgressBar: {
+            const float p = std::clamp(n.f_val, 0.0f, 1.0f);
+            const float rad = std::min(st.border_radius, n.h * 0.5f);
+            f1ux_draw_rect_rounded(n.x, n.y, n.w, n.h, rad, st.slider_track_color);
+            if (p > 0.0f) {
+                const float fw = std::max(n.h, n.w * p);
+                f1ux_draw_rect_rounded(n.x, n.y, std::min(n.w, fw), n.h, rad, st.slider_fill_color);
+            }
+            break;
+        }
+        default: break;
+    }
+}
+
+void layout_begin_container(LayoutKind kind, float padding, float gap, float width, float height, F1uxColor bg_color) {
+    ensure_ui_style_init();
+    if (g_layout.stack.empty()) {
+        g_layout.nodes.clear();
+    }
+    LayoutNode node;
+    node.kind    = kind;
+    node.padding = std::max(0.0f, padding);
+    node.gap     = std::max(0.0f, gap);
+    node.pref_w  = width;
+    node.pref_h  = height;
+    node.color   = bg_color;
+    const int idx = static_cast<int>(g_layout.nodes.size());
+    g_layout.nodes.push_back(std::move(node));
+    if (!g_layout.stack.empty()) {
+        g_layout.nodes[static_cast<size_t>(g_layout.stack.back())].children.push_back(idx);
+    }
+    g_layout.stack.push_back(idx);
+}
+
+void layout_end_container() {
+    if (g_layout.stack.empty()) return;
+    g_layout.stack.pop_back();
+    if (g_layout.stack.empty() && !g_layout.nodes.empty()) {
+        layout_pass1_measure(0);
+        const float root_x = g_gfx.ui.in_panel ? g_gfx.ui.cursor_x : 16.0f;
+        const float root_y = g_gfx.ui.in_panel ? g_gfx.ui.cursor_y : 16.0f;
+        const float root_w = (g_layout.nodes[0].pref_w > 0.0f)
+            ? g_layout.nodes[0].pref_w
+            : g_layout.nodes[0].min_w;
+        const float root_h = (g_layout.nodes[0].pref_h > 0.0f)
+            ? g_layout.nodes[0].pref_h
+            : g_layout.nodes[0].min_h;
+        layout_pass2_arrange_and_draw(0, root_x, root_y, root_w, root_h);
+        if (g_gfx.ui.in_panel) {
+            g_gfx.ui.cursor_y += g_layout.nodes[0].h + g_gfx.ui.style.item_spacing;
+        }
+    }
+}
+
+void layout_push_leaf(LayoutNode node) {
+    if (g_layout.stack.empty()) {
+        /* Standalone fallback: measure & draw immediately */
+        g_layout.nodes.clear();
+        g_layout.nodes.push_back(std::move(node));
+        const float x = g_gfx.ui.in_panel ? g_gfx.ui.cursor_x : 16.0f;
+        const float y = g_gfx.ui.in_panel ? g_gfx.ui.cursor_y : 16.0f;
+        const float w = g_gfx.ui.in_panel ? g_gfx.ui.content_w : g_layout.nodes[0].min_w;
+        layout_pass2_arrange_and_draw(0, x, y, w, g_layout.nodes[0].min_h);
+        if (g_gfx.ui.in_panel) {
+            g_gfx.ui.cursor_y += g_layout.nodes[0].h + g_gfx.ui.style.item_spacing;
+        }
+        return;
+    }
+    const int idx = static_cast<int>(g_layout.nodes.size());
+    g_layout.nodes.push_back(std::move(node));
+    g_layout.nodes[static_cast<size_t>(g_layout.stack.back())].children.push_back(idx);
+}
+
+} // namespace
+
+extern "C" {
+
+void gfx_begin_row(float padding, float gap, float width, float height, F1uxColor bg_color) {
+    layout_begin_container(LayoutKind::Row, padding, gap, width, height, bg_color);
+}
+
+void gfx_end_row(void) {
+    layout_end_container();
+}
+
+void gfx_begin_col(float padding, float gap, float width, float height, F1uxColor bg_color) {
+    layout_begin_container(LayoutKind::Col, padding, gap, width, height, bg_color);
+}
+
+void gfx_end_col(void) {
+    layout_end_container();
+}
+
+void gfx_label(const char* text, float size, F1uxColor color) {
+    ensure_ui_style_init();
+    const float fsz = (size > 0.0f) ? size : g_gfx.ui.style.font_size;
+    const char* txt = text ? text : "";
+    LayoutNode n;
+    n.kind  = LayoutKind::Label;
+    n.text  = txt;
+    n.f_val = fsz;
+    n.color = color;
+    n.min_w = layout_measure_text(txt, fsz);
+    n.min_h = fsz + 4.0f;
+    layout_push_leaf(std::move(n));
+}
+
+bool gfx_button(const char* id, const char* text) {
+    ensure_ui_style_init();
+    const F1uxStyle& st = g_gfx.ui.style;
+    const char* id_str = id ? id : (text ? text : "btn");
+    const char* txt    = text ? text : "Button";
+    const uint64_t hid = fnv1a_hash(id_str);
+
+    LayoutRect prev;
+    bool hovered = false;
+    bool clicked = false;
+    bool active  = false;
+    if (layout_find_prev_rect(hid, prev)) {
+        const F1uxVec2 mp = f1ux_mouse_pos();
+        hovered = (mp.x >= prev.x && mp.x <= prev.x + prev.w && mp.y >= prev.y && mp.y <= prev.y + prev.h);
+        if (hovered) {
+            g_layout.hot_id = hid;
+            if (f1ux_mouse_button_pressed(F1UX_MOUSE_LEFT)) {
+                g_layout.active_id = hid;
+            }
+        }
+        active = (g_layout.active_id == hid) && f1ux_mouse_button_down(F1UX_MOUSE_LEFT);
+        if (g_layout.active_id == hid && !f1ux_mouse_button_down(F1UX_MOUSE_LEFT)) {
+            if (hovered) clicked = true;
+            g_layout.active_id = 0;
+        }
+    }
+
+    LayoutNode n;
+    n.kind    = LayoutKind::Button;
+    n.id_hash = hid;
+    n.text    = txt;
+    n.hovered = hovered;
+    n.active  = active;
+    n.min_w   = std::max(80.0f, layout_measure_text(txt, st.font_size) + 2.0f * st.padding);
+    n.min_h   = st.font_size + st.padding * 1.3f;
+    layout_push_leaf(std::move(n));
+    return clicked;
+}
+
+bool gfx_slider_float(const char* id, const char* label, float* value_ptr, float min_val, float max_val) {
+    ensure_ui_style_init();
+    if (!value_ptr || max_val <= min_val) return false;
+    const F1uxStyle& st = g_gfx.ui.style;
+    const char* id_str = id ? id : (label ? label : "slider_f");
+    const char* lbl    = label ? label : "Value";
+    const uint64_t hid = fnv1a_hash(id_str);
+
+    LayoutRect prev;
+    bool hovered = false;
+    bool active  = false;
+    bool changed = false;
+    if (layout_find_prev_rect(hid, prev)) {
+        const F1uxVec2 mp = f1ux_mouse_pos();
+        hovered = (mp.x >= prev.x - 7.0f && mp.x <= prev.x + prev.w + 7.0f &&
+                   mp.y >= prev.y && mp.y <= prev.y + prev.h);
+        if (hovered && f1ux_mouse_button_pressed(F1UX_MOUSE_LEFT)) {
+            g_layout.active_id = hid;
+        }
+        if (g_layout.active_id == hid && !f1ux_mouse_button_down(F1UX_MOUSE_LEFT)) {
+            g_layout.active_id = 0;
+        }
+        active = (g_layout.active_id == hid && f1ux_mouse_button_down(F1UX_MOUSE_LEFT));
+        if (active) {
+            const float t_new = std::clamp((mp.x - prev.x) / std::max(prev.w, 1.0f), 0.0f, 1.0f);
+            const float nv    = min_val + t_new * (max_val - min_val);
+            if (std::fabs(nv - *value_ptr) > 1e-6f) {
+                *value_ptr = nv;
+                changed = true;
+            }
+        }
+    }
+
+    LayoutNode n;
+    n.kind    = LayoutKind::SliderFloat;
+    n.id_hash = hid;
+    n.label   = lbl;
+    n.f_val   = *value_ptr;
+    n.f_min   = min_val;
+    n.f_max   = max_val;
+    n.hovered = hovered;
+    n.active  = active;
+    n.min_w   = std::max(180.0f, layout_measure_text(lbl, st.font_size * 0.9f) + 60.0f);
+    n.min_h   = st.font_size * 1.1f + 22.0f;
+    layout_push_leaf(std::move(n));
+    return changed;
+}
+
+bool gfx_slider_int(const char* id, const char* label, int32_t* value_ptr, int32_t min_val, int32_t max_val) {
+    ensure_ui_style_init();
+    if (!value_ptr || max_val <= min_val) return false;
+    const F1uxStyle& st = g_gfx.ui.style;
+    const char* id_str = id ? id : (label ? label : "slider_i");
+    const char* lbl    = label ? label : "Value";
+    const uint64_t hid = fnv1a_hash(id_str);
+
+    LayoutRect prev;
+    bool hovered = false;
+    bool active  = false;
+    bool changed = false;
+    if (layout_find_prev_rect(hid, prev)) {
+        const F1uxVec2 mp = f1ux_mouse_pos();
+        hovered = (mp.x >= prev.x - 7.0f && mp.x <= prev.x + prev.w + 7.0f &&
+                   mp.y >= prev.y && mp.y <= prev.y + prev.h);
+        if (hovered && f1ux_mouse_button_pressed(F1UX_MOUSE_LEFT)) {
+            g_layout.active_id = hid;
+        }
+        if (g_layout.active_id == hid && !f1ux_mouse_button_down(F1UX_MOUSE_LEFT)) {
+            g_layout.active_id = 0;
+        }
+        active = (g_layout.active_id == hid && f1ux_mouse_button_down(F1UX_MOUSE_LEFT));
+        if (active) {
+            const float t_new = std::clamp((mp.x - prev.x) / std::max(prev.w, 1.0f), 0.0f, 1.0f);
+            const int32_t nv  = min_val + static_cast<int32_t>(std::round(t_new * static_cast<float>(max_val - min_val)));
+            if (nv != *value_ptr) {
+                *value_ptr = nv;
+                changed = true;
+            }
+        }
+    }
+
+    LayoutNode n;
+    n.kind    = LayoutKind::SliderInt;
+    n.id_hash = hid;
+    n.label   = lbl;
+    n.i_val   = *value_ptr;
+    n.i_min   = min_val;
+    n.i_max   = max_val;
+    n.hovered = hovered;
+    n.active  = active;
+    n.min_w   = std::max(180.0f, layout_measure_text(lbl, st.font_size * 0.9f) + 60.0f);
+    n.min_h   = st.font_size * 1.1f + 22.0f;
+    layout_push_leaf(std::move(n));
+    return changed;
+}
+
+bool gfx_checkbox(const char* id, const char* label, bool* checked_ptr) {
+    ensure_ui_style_init();
+    if (!checked_ptr) return false;
+    const F1uxStyle& st = g_gfx.ui.style;
+    const char* id_str = id ? id : (label ? label : "checkbox");
+    const char* lbl    = label ? label : "";
+    const uint64_t hid = fnv1a_hash(id_str);
+
+    LayoutRect prev;
+    bool hovered = false;
+    bool changed = false;
+    if (layout_find_prev_rect(hid, prev)) {
+        const F1uxVec2 mp = f1ux_mouse_pos();
+        hovered = (mp.x >= prev.x && mp.x <= prev.x + prev.w && mp.y >= prev.y && mp.y <= prev.y + prev.h);
+        if (hovered && f1ux_mouse_button_pressed(F1UX_MOUSE_LEFT)) {
+            *checked_ptr = !(*checked_ptr);
+            changed = true;
+        }
+    }
+
+    LayoutNode n;
+    n.kind    = LayoutKind::Checkbox;
+    n.id_hash = hid;
+    n.label   = lbl;
+    n.b_val   = *checked_ptr;
+    n.hovered = hovered;
+    n.min_w   = st.font_size + 12.0f + layout_measure_text(lbl, st.font_size);
+    n.min_h   = st.font_size + 8.0f;
+    layout_push_leaf(std::move(n));
+    return changed;
+}
+
+void gfx_progressbar(float progress, float height) {
+    ensure_ui_style_init();
+    LayoutNode n;
+    n.kind  = LayoutKind::ProgressBar;
+    n.f_val = progress;
+    n.min_w = 180.0f;
+    n.min_h = (height > 0.0f) ? height : 14.0f;
+    layout_push_leaf(std::move(n));
+}
+
+} // extern "C"

@@ -1,0 +1,35 @@
+import gfx
+
+fn main() -> i32:
+    let bg_panel = gfx.rgba(30, 34, 44, 255)
+    let bg_row   = gfx.rgba(42, 48, 62, 255)
+    let txt_col  = gfx.rgba(235, 240, 250, 255)
+
+    let mut fval: f32 = 0.5
+    let mut ival: i32 = 16
+    let mut checked: bool = true
+    let mut clicks: i32 = 0
+
+    for frame in 0..3:
+        gfx.begin_col(12.0, 8.0, 420.0, 0.0, bg_panel)
+        gfx.label("F1ux Layout Engine Test", 18.0, txt_col)
+
+        gfx.begin_row(8.0, 10.0, 0.0, 0.0, bg_row)
+        if gfx.button("btn_ok", "Run"):
+            clicks += 1
+        if gfx.button("btn_cancel", "Reset"):
+            fval = 0.5
+        gfx.end_row()
+
+        gfx.slider_float("sl_cfg", "CFG Scale", &fval, 1.0, 15.0)
+        gfx.slider_int("sl_steps", "Steps", &ival, 1, 50)
+        gfx.checkbox("chk_fp16", "Use FP16", &checked)
+        gfx.progressbar(0.75, 16.0)
+        gfx.end_col()
+
+    if !checked or ival != 16:
+        print("FAIL: widget state corrupted")
+        return 1
+
+    print("GFX LAYOUT TEST PASSED")
+    return 0

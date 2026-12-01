@@ -2794,6 +2794,17 @@ private:
         add("f1ux_mouse_button_down",  {i32},             bl);
         add("f1ux_mouse_button_pressed",{i32},            bl);
         add("f1ux_mouse_wheel",        {},                f32);
+
+        add("gfx_begin_row",           {f32, f32, f32, f32, v4}, vd);
+        add("gfx_end_row",             {},                vd);
+        add("gfx_begin_col",           {f32, f32, f32, f32, v4}, vd);
+        add("gfx_end_col",             {},                vd);
+        add("gfx_label",               {ptr, f32, v4},    vd);
+        add("gfx_button",              {ptr, ptr},        bl);
+        add("gfx_slider_float",        {ptr, ptr, ptr, f32, f32}, bl);
+        add("gfx_slider_int",          {ptr, ptr, ptr, i32, i32}, bl);
+        add("gfx_checkbox",            {ptr, ptr, ptr},   bl);
+        add("gfx_progressbar",         {f32, f32},        vd);
         add("f1ux_matmul_new",         {F1uxType::make_tensor({}), F1uxType::make_tensor({})},
                                        F1uxType::make_tensor({}));
         add("pow",                     {f64, f64},        f64);
@@ -3050,6 +3061,8 @@ private:
                             e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
                         } else if (e.op == "rgb" || e.op == "rgba" || e.op == "color") {
                             e.inferred_type = F1uxType::make(TypeKind::Vec4);
+                        } else if (e.op == "button" || e.op == "slider_float" || e.op == "slider_int" || e.op == "checkbox") {
+                            e.inferred_type = F1uxType::make(TypeKind::Bool);
                         } else if (e.lhs->kind == Expr::Kind::Var && enum_decls_.count(e.lhs->str_val) != 0) {
                         const EnumDecl* ed = enum_decls_[e.lhs->str_val];
                         F1uxType et;
@@ -5100,6 +5113,12 @@ private:
                 const F1uxType i32_t = F1uxType::make(TypeKind::I32);
                 const F1uxType f32_t = F1uxType::make(TypeKind::F32);
                 const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+                if (e.op == "begin_row" || e.op == "end_row" || e.op == "begin_col" || e.op == "end_col" ||
+                    e.op == "label" || e.op == "button" || e.op == "slider_float" ||
+                    e.op == "slider_int" || e.op == "checkbox" || e.op == "progressbar") {
+                    e.str_val = "gfx_" + e.op;
+                    return emit_call(e, agg_dest_off, err);
+                }
                 if (e.op == "Window" && e.args.size() >= 3) {
                     const int64_t s0 = alloc_stack(8, 8);
                     const int64_t s1 = alloc_stack(8, 8);

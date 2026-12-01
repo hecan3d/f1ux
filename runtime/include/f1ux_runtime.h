@@ -488,6 +488,18 @@ F1UX_API bool      f1ux_ui_button(const char* label);
 F1UX_API bool      f1ux_ui_slider(const char* label, float* value, float min_val, float max_val);
 F1UX_API void      f1ux_ui_text(const char* text);
 
+/* Двухпроходный UI Layout Engine и immediate-mode виджеты */
+F1UX_API void      gfx_begin_row(float padding, float gap, float width, float height, F1uxColor bg_color);
+F1UX_API void      gfx_end_row(void);
+F1UX_API void      gfx_begin_col(float padding, float gap, float width, float height, F1uxColor bg_color);
+F1UX_API void      gfx_end_col(void);
+F1UX_API void      gfx_label(const char* text, float size, F1uxColor color);
+F1UX_API bool      gfx_button(const char* id, const char* text);
+F1UX_API bool      gfx_slider_float(const char* id, const char* label, float* value_ptr, float min_val, float max_val);
+F1UX_API bool      gfx_slider_int(const char* id, const char* label, int32_t* value_ptr, int32_t min_val, int32_t max_val);
+F1UX_API bool      gfx_checkbox(const char* id, const char* label, bool* checked_ptr);
+F1UX_API void      gfx_progressbar(float progress, float height);
+
 /* 3D-графика и загрузка .obj мешей */
 F1UX_API void      f1ux_begin_3d(const Camera3D* camera);
 F1UX_API void      f1ux_end_3d(void);

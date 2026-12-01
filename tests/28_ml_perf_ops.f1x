@@ -8,7 +8,7 @@ fn abs_f32(x: f32) -> f32:
 
 fn main() -> i32:
     # 1. Test mmap_open / mmap_size / mmap_data / mmap_close
-    let mf = io.mmap_open("tests\\11_tensor_avx2.f1x")
+    let mf = io.mmap_open("tests/11_tensor_avx2.f1x")
     let msz = io.mmap_size(mf)
     let mptr = io.mmap_data(mf)
     if msz <= 0:
@@ -21,11 +21,15 @@ fn main() -> i32:
     # 2. Test in-place / _into ops vs _new ops
     ml.seed(101)
     let x = ml.randn([2, 8])
+    defer f1ux_tensor_destroy(x)
     let w = ml.zeros([8])
+    defer f1ux_tensor_destroy(w)
     f1ux_tensor_fill_randn(w)
 
     let ref_rms = ml.rms_norm(x, w, 0.00001)
+    defer f1ux_tensor_destroy(ref_rms)
     let out_rms = ml.zeros([2, 8])
+    defer f1ux_tensor_destroy(out_rms)
     ml.rms_norm_into(x, w, 0.00001, out_rms)
     for r in 0..2:
         for c in 0..8:
@@ -34,9 +38,15 @@ fn main() -> i32:
                 return 1
 
     let g = ml.randn([2, 8])
+    defer f1ux_tensor_destroy(g)
     let u = ml.randn([2, 8])
-    let ref_sm = ml.mul(ml.silu(g), u)
+    defer f1ux_tensor_destroy(u)
+    let silu_g = ml.silu(g)
+    defer f1ux_tensor_destroy(silu_g)
+    let ref_sm = ml.mul(silu_g, u)
+    defer f1ux_tensor_destroy(ref_sm)
     let out_sm = ml.zeros([2, 8])
+    defer f1ux_tensor_destroy(out_sm)
     ml.silu_mul_into(g, u, out_sm)
     for r in 0..2:
         for c in 0..8:
@@ -46,7 +56,11 @@ fn main() -> i32:
 
     # 3. Test RoPE & RoPE NeoX (precomputed tables + inplace)
     let ref_rope = ml.rope(x, 5, 10000.0)
-    let inp_rope = ml.add(x, ml.zeros([2, 8]))
+    defer f1ux_tensor_destroy(ref_rope)
+    let z28 = ml.zeros([2, 8])
+    defer f1ux_tensor_destroy(z28)
+    let inp_rope = ml.add(x, z28)
+    defer f1ux_tensor_destroy(inp_rope)
     ml.rope_inplace(inp_rope, 5, 10000.0)
     for r in 0..2:
         for c in 0..8:
@@ -55,7 +69,9 @@ fn main() -> i32:
                 return 1
 
     let ref_neox = ml.rope_neox(x, 5, 10000.0)
-    let inp_neox = ml.add(x, ml.zeros([2, 8]))
+    defer f1ux_tensor_destroy(ref_neox)
+    let inp_neox = ml.add(x, z28)
+    defer f1ux_tensor_destroy(inp_neox)
     ml.rope_neox_inplace(inp_neox, 5, 10000.0)
     for r in 0..2:
         for c in 0..8:
@@ -65,13 +81,19 @@ fn main() -> i32:
 
     # 4. Test attention_step_into (multi-head + thread_local scores + AVX2)
     let q = ml.randn([1, 16])
+    defer f1ux_tensor_destroy(q)
     let kc = ml.zeros([4, 8])
+    defer f1ux_tensor_destroy(kc)
     let vc = ml.zeros([4, 8])
+    defer f1ux_tensor_destroy(vc)
     let kv = ml.randn([1, 8])
+    defer f1ux_tensor_destroy(kv)
     ml.kv_cache_update(kc, 0, kv)
     ml.kv_cache_update(vc, 0, kv)
     let attn_ref = ml.attention_step(q, kc, vc, 0, 4, 2, 4)
+    defer f1ux_tensor_destroy(attn_ref)
     let attn_into = ml.zeros([1, 16])
+    defer f1ux_tensor_destroy(attn_into)
     ml.attention_step_into(q, kc, vc, 0, 4, 2, 4, attn_into)
     for c in 0..16:
         if abs_f32(attn_ref[0][c] - attn_into[0][c]) > 0.0001:

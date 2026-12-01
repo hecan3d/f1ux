@@ -83,6 +83,7 @@ typedef struct F1uxTensor {
     uint64_t           gpu_ptr;             /* Резидентный адрес в VRAM (0 если не выделен) */
     int32_t            gpu_state;           /* 0=cpu_only, 1=gpu_valid, 2=both_valid */
     int32_t            _pad_gpu;
+    int64_t            offset;              /* Смещение view в элементах от базового буфера */
 } F1uxTensor;
 
 F1UX_STATIC_ASSERT(sizeof(F1uxStr) == 16,    "F1uxStr must be 16 bytes");
@@ -91,7 +92,7 @@ F1UX_STATIC_ASSERT(sizeof(F1uxVec3) == 12,   "F1uxVec3 must be 12 bytes");
 F1UX_STATIC_ASSERT(sizeof(F1uxVec4) == 16,   "F1uxVec4 must be 16 bytes");
 F1UX_STATIC_ASSERT(sizeof(F1uxMat4) == 64,   "F1uxMat4 must be 64 bytes");
 F1UX_STATIC_ASSERT(sizeof(F1uxColor) == 16,  "F1uxColor must be 16 bytes");
-F1UX_STATIC_ASSERT(sizeof(F1uxTensor) == 184,"F1uxTensor must be 184 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxTensor) == 192,"F1uxTensor must be 192 bytes");
 
 /* ============================================================================
  * 2. rt_mem: Линейный арена-аллокатор и выровненное выделение памяти
@@ -270,6 +271,12 @@ F1UX_API void        f1ux_attention_step_into(const F1uxTensor* q, const F1uxTen
                                               int64_t head_dim, F1uxTensor* out);
 F1UX_API void        f1ux_ml_gpu_sync(void);
 F1UX_API void        f1ux_ml_to_cpu(F1uxTensor* tensor);
+
+/* Strided Zero-Copy Tensor Views */
+F1UX_API bool        f1ux_tensor_is_contiguous(const F1uxTensor* tensor);
+F1UX_API F1uxTensor* f1ux_tensor_slice(const F1uxTensor* tensor, int64_t dim, int64_t start, int64_t end);
+F1UX_API F1uxTensor* f1ux_tensor_transpose_view(const F1uxTensor* tensor);
+F1UX_API F1uxTensor* f1ux_tensor_reshape_view(const F1uxTensor* tensor, int64_t rows, int64_t cols);
 
 /* ============================================================================
  * 4. rt_gfx: Sokol-окно, батч-рендерер 2D/UI, 3D-камера/меши и ввод

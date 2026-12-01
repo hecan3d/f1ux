@@ -2222,6 +2222,7 @@ static F1uxTensor* tensor_create_uninit(int64_t ndim, const int64_t* shape) {
     tensor->gpu_ptr   = 0;
     tensor->gpu_state = 0;
     tensor->_pad_gpu  = 0;
+    tensor->offset    = 0;
     std::memcpy(tensor->shape,   norm_shape,   sizeof(norm_shape));
     std::memcpy(tensor->strides, norm_strides, sizeof(norm_strides));
     return tensor;
@@ -2270,6 +2271,7 @@ F1uxTensor* f1ux_tensor_create_arena(F1uxArena* arena, int64_t ndim, const int64
     tensor->gpu_ptr   = 0;
     tensor->gpu_state = 0;
     tensor->_pad_gpu  = 0;
+    tensor->offset    = 0;
     std::memcpy(tensor->shape,   norm_shape,   sizeof(norm_shape));
     std::memcpy(tensor->strides, norm_strides, sizeof(norm_strides));
     return tensor;
@@ -2311,15 +2313,18 @@ void f1ux_tensor_destroy(F1uxTensor* tensor) {
     if (!tensor) {
         return;
     }
-    if (tensor->gpu_ptr != 0) {
+    if (tensor->owns_data == 1 && tensor->gpu_ptr != 0) {
         g_cuda.free_gpu_tensor(tensor);
     }
     if (tensor->grad) {
         f1ux_tensor_destroy(tensor->grad);
         tensor->grad = nullptr;
     }
-    if (tensor->owns_data != 0) {
+    if (tensor->owns_data == 1) {
         f1ux_aligned_free(tensor->data);
+        tensor->data = nullptr;
+        std::free(tensor);
+    } else if (tensor->owns_data == 2) {
         tensor->data = nullptr;
         std::free(tensor);
     }
@@ -2390,6 +2395,99 @@ void f1ux_ml_seed(uint64_t seed) {
     g_rng_state.s[3] = splitmix64(&st);
 }
 
+static bool tensor_is_contiguous_impl(const F1uxTensor* t) {
+    if (!is_valid_f32_tensor(t)) return false;
+    int64_t expected = 1;
+    for (int64_t d = t->ndim - 1; d >= 0; --d) {
+        if (t->shape[d] > 1 && t->strides[d] != expected) {
+            return false;
+        }
+        expected *= t->shape[d];
+    }
+    return true;
+}
+
+static int64_t tensor_linear_to_offset(const F1uxTensor* t, int64_t linear_idx) {
+    if (tensor_is_contiguous_impl(t)) {
+        return linear_idx;
+    }
+    int64_t off = 0;
+    int64_t rem = linear_idx;
+    for (int64_t d = t->ndim - 1; d >= 0; --d) {
+        const int64_t s = t->shape[d];
+        const int64_t coord = rem % s;
+        rem /= s;
+        off += coord * t->strides[d];
+    }
+    return off;
+}
+
+static F1uxTensor* alloc_view_shell(const F1uxTensor* src) {
+    auto* view = static_cast<F1uxTensor*>(std::malloc(sizeof(F1uxTensor)));
+    if (!view) return nullptr;
+    *view = *src;
+    view->owns_data = 2;
+    view->grad      = nullptr;
+    view->gpu_ptr   = 0;
+    view->gpu_state = 0;
+    view->_pad_gpu  = 0;
+    return view;
+}
+
+bool f1ux_tensor_is_contiguous(const F1uxTensor* tensor) {
+    return tensor_is_contiguous_impl(tensor);
+}
+
+F1uxTensor* f1ux_tensor_slice(const F1uxTensor* tensor, int64_t dim, int64_t start, int64_t end) {
+    if (!is_valid_f32_tensor(tensor) || dim < 0 || dim >= tensor->ndim) return nullptr;
+    if (start < 0 || end <= start || end > tensor->shape[dim]) return nullptr;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
+    F1uxTensor* view = alloc_view_shell(tensor);
+    if (!view) return nullptr;
+    const int64_t delta = start * tensor->strides[dim];
+    view->data   = tensor->data + delta;
+    view->offset = tensor->offset + delta;
+    view->shape[dim] = end - start;
+    int64_t numel = 1;
+    for (int64_t d = 0; d < view->ndim; ++d) numel *= view->shape[d];
+    view->numel = numel;
+    return view;
+}
+
+F1uxTensor* f1ux_tensor_transpose_view(const F1uxTensor* tensor) {
+    if (!is_valid_f32_tensor(tensor) || tensor->ndim != 2) return nullptr;
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
+    F1uxTensor* view = alloc_view_shell(tensor);
+    if (!view) return nullptr;
+    view->shape[0]   = tensor->shape[1];
+    view->shape[1]   = tensor->shape[0];
+    view->strides[0] = tensor->strides[1];
+    view->strides[1] = tensor->strides[0];
+    return view;
+}
+
+F1uxTensor* f1ux_tensor_reshape_view(const F1uxTensor* tensor, int64_t rows, int64_t cols) {
+    if (!is_valid_f32_tensor(tensor) || rows <= 0 || cols <= 0 || rows * cols != tensor->numel) {
+        return nullptr;
+    }
+    if (!tensor_is_contiguous_impl(tensor)) {
+        return nullptr;
+    }
+    g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
+    F1uxTensor* view = alloc_view_shell(tensor);
+    if (!view) return nullptr;
+    view->ndim = 2;
+    view->shape[0] = rows;
+    view->shape[1] = cols;
+    view->strides[0] = cols;
+    view->strides[1] = 1;
+    for (int64_t d = 2; d < F1UX_TENSOR_MAX_DIMS; ++d) {
+        view->shape[d] = 0;
+        view->strides[d] = 0;
+    }
+    return view;
+}
+
 void f1ux_matmul(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out) {
     if (!is_valid_f32_tensor(a) || !is_valid_f32_tensor(b) || !is_valid_f32_tensor(out)) {
         return;
@@ -2402,7 +2500,24 @@ void f1ux_matmul(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out) {
         if (b->shape[0] != K || out->shape[0] != M || out->shape[1] != N) {
             return;
         }
-        if (out->data == a->data || out->data == b->data) {
+        if (out->data == a->data || out->data == b->data ||
+            !tensor_is_contiguous_impl(a) || !tensor_is_contiguous_impl(b) || !tensor_is_contiguous_impl(out)) {
+            if (!tensor_is_contiguous_impl(a) || !tensor_is_contiguous_impl(b) || !tensor_is_contiguous_impl(out)) {
+                const int64_t as0 = a->strides[0], as1 = a->strides[1];
+                const int64_t bs0 = b->strides[0], bs1 = b->strides[1];
+                const int64_t os0 = out->strides[0], os1 = out->strides[1];
+                for (int64_t m = 0; m < M; ++m) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int64_t k = 0; k < K; ++k) {
+                            acc += static_cast<double>(a->data[m * as0 + k * as1]) *
+                                   static_cast<double>(b->data[k * bs0 + n * bs1]);
+                        }
+                        out->data[m * os0 + n * os1] = static_cast<float>(acc);
+                    }
+                }
+                return;
+            }
             const size_t bytes = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
             float* tmp = static_cast<float*>(f1ux_aligned_alloc(bytes, F1UX_SIMD_ALIGN));
             if (!tmp) {
@@ -2510,12 +2625,27 @@ void f1ux_tensor_add(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out) 
     }
 
     if (shapes_equal(a, b) && shapes_equal(a, out)) {
-        dispatch_vec_add(a->data, b->data, out->data, a->numel);
+        if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(b) && tensor_is_contiguous_impl(out)) {
+            dispatch_vec_add(a->data, b->data, out->data, a->numel);
+        } else {
+            for (int64_t i = 0; i < a->numel; ++i) {
+                out->data[tensor_linear_to_offset(out, i)] =
+                    a->data[tensor_linear_to_offset(a, i)] + b->data[tensor_linear_to_offset(b, i)];
+            }
+        }
         return;
     }
 
     if (b->numel == 1 && shapes_equal(a, out)) {
-        dispatch_vec_add_scalar(a->data, b->data[0], out->data, a->numel);
+        if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(out)) {
+            dispatch_vec_add_scalar(a->data, b->data[0], out->data, a->numel);
+        } else {
+            const float bv = b->data[0];
+            for (int64_t i = 0; i < a->numel; ++i) {
+                out->data[tensor_linear_to_offset(out, i)] =
+                    a->data[tensor_linear_to_offset(a, i)] + bv;
+            }
+        }
         return;
     }
 
@@ -2524,10 +2654,18 @@ void f1ux_tensor_add(const F1uxTensor* a, const F1uxTensor* b, F1uxTensor* out) 
     const bool valid_bias_2d = (b->ndim == 2 && b->shape[0] == 1 && b->shape[1] == last_dim);
 
     if ((valid_bias_1d || valid_bias_2d) && shapes_equal(a, out)) {
-        const int64_t rows = a->numel / last_dim;
-        for (int64_t r = 0; r < rows; ++r) {
-            const int64_t offset = r * last_dim;
-            dispatch_vec_add(a->data + offset, b->data, out->data + offset, last_dim);
+        if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(b) && tensor_is_contiguous_impl(out)) {
+            const int64_t rows = a->numel / last_dim;
+            for (int64_t r = 0; r < rows; ++r) {
+                const int64_t offset = r * last_dim;
+                dispatch_vec_add(a->data + offset, b->data, out->data + offset, last_dim);
+            }
+        } else {
+            for (int64_t i = 0; i < a->numel; ++i) {
+                out->data[tensor_linear_to_offset(out, i)] =
+                    a->data[tensor_linear_to_offset(a, i)] +
+                    b->data[tensor_linear_to_offset(b, i % last_dim)];
+            }
         }
     }
 }
@@ -2539,7 +2677,14 @@ void f1ux_relu(const F1uxTensor* in, F1uxTensor* out) {
     if (!shapes_equal(in, out)) {
         return;
     }
-    dispatch_vec_relu(in->data, out->data, in->numel);
+    if (tensor_is_contiguous_impl(in) && tensor_is_contiguous_impl(out)) {
+        dispatch_vec_relu(in->data, out->data, in->numel);
+    } else {
+        for (int64_t i = 0; i < in->numel; ++i) {
+            const float v = in->data[tensor_linear_to_offset(in, i)];
+            out->data[tensor_linear_to_offset(out, i)] = (v > 0.0f) ? v : 0.0f;
+        }
+    }
 }
 
 void f1ux_tensor_scale(const F1uxTensor* in, float scale, F1uxTensor* out) {
@@ -2549,7 +2694,14 @@ void f1ux_tensor_scale(const F1uxTensor* in, float scale, F1uxTensor* out) {
     if (!shapes_equal(in, out)) {
         return;
     }
-    dispatch_vec_scale(in->data, scale, out->data, in->numel);
+    if (tensor_is_contiguous_impl(in) && tensor_is_contiguous_impl(out)) {
+        dispatch_vec_scale(in->data, scale, out->data, in->numel);
+    } else {
+        for (int64_t i = 0; i < in->numel; ++i) {
+            out->data[tensor_linear_to_offset(out, i)] =
+                in->data[tensor_linear_to_offset(in, i)] * scale;
+        }
+    }
 }
 
 void f1ux_softmax(const F1uxTensor* in, F1uxTensor* out) {
@@ -2586,7 +2738,15 @@ float f1ux_tensor_dot(const F1uxTensor* a, const F1uxTensor* b) {
     }
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
-    return dispatch_vec_dot(a->data, b->data, a->numel);
+    if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(b)) {
+        return dispatch_vec_dot(a->data, b->data, a->numel);
+    }
+    double acc = 0.0;
+    for (int64_t i = 0; i < a->numel; ++i) {
+        acc += static_cast<double>(a->data[tensor_linear_to_offset(a, i)]) *
+               static_cast<double>(b->data[tensor_linear_to_offset(b, i)]);
+    }
+    return static_cast<float>(acc);
 }
 
 float f1ux_tensor_sum(const F1uxTensor* tensor) {
@@ -2594,7 +2754,14 @@ float f1ux_tensor_sum(const F1uxTensor* tensor) {
         return 0.0f;
     }
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
-    return dispatch_vec_sum(tensor->data, tensor->numel);
+    if (tensor_is_contiguous_impl(tensor)) {
+        return dispatch_vec_sum(tensor->data, tensor->numel);
+    }
+    double acc = 0.0;
+    for (int64_t i = 0; i < tensor->numel; ++i) {
+        acc += static_cast<double>(tensor->data[tensor_linear_to_offset(tensor, i)]);
+    }
+    return static_cast<float>(acc);
 }
 
 float f1ux_tensor_get(const F1uxTensor* tensor, int64_t index) {
@@ -2602,7 +2769,7 @@ float f1ux_tensor_get(const F1uxTensor* tensor, int64_t index) {
         return 0.0f;
     }
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(tensor));
-    return tensor->data[index];
+    return tensor->data[tensor_linear_to_offset(tensor, index)];
 }
 
 void f1ux_tensor_set(F1uxTensor* tensor, int64_t index, float value) {
@@ -2610,7 +2777,7 @@ void f1ux_tensor_set(F1uxTensor* tensor, int64_t index, float value) {
         return;
     }
     g_cuda.sync_to_cpu(tensor);
-    tensor->data[index] = value;
+    tensor->data[tensor_linear_to_offset(tensor, index)] = value;
     tensor->gpu_state = 0;
 }
 
@@ -2660,7 +2827,7 @@ void f1ux_tensor_print(const F1uxTensor* tensor) {
 
     const int64_t limit = std::min<int64_t>(tensor->numel, 16);
     for (int64_t i = 0; i < limit; ++i) {
-        std::printf("%.4f%s", tensor->data[i], (i + 1 < limit) ? ", " : "");
+        std::printf("%.4f%s", tensor->data[tensor_linear_to_offset(tensor, i)], (i + 1 < limit) ? ", " : "");
     }
     if (tensor->numel > limit) {
         std::printf(", ...");
@@ -2824,13 +2991,36 @@ F1uxTensor* f1ux_tensor_add_new(const F1uxTensor* a, const F1uxTensor* b) {
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
     if (a->numel == b->numel) {
-        dispatch_vec_add(a->data, b->data, out->data, a->numel);
+        if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(b)) {
+            dispatch_vec_add(a->data, b->data, out->data, a->numel);
+        } else {
+            for (int64_t i = 0; i < a->numel; ++i) {
+                out->data[i] = a->data[tensor_linear_to_offset(a, i)] + b->data[tensor_linear_to_offset(b, i)];
+            }
+        }
     } else if (b->numel == 1) {
-        dispatch_vec_add_scalar(a->data, b->data[0], out->data, a->numel);
+        if (tensor_is_contiguous_impl(a)) {
+            dispatch_vec_add_scalar(a->data, b->data[0], out->data, a->numel);
+        } else {
+            const float bv = b->data[0];
+            for (int64_t i = 0; i < a->numel; ++i) {
+                out->data[i] = a->data[tensor_linear_to_offset(a, i)] + bv;
+            }
+        }
     } else {
         const int64_t rows = a->shape[0], cols = a->shape[1];
-        for (int64_t r = 0; r < rows; ++r) {
-            dispatch_vec_add(a->data + r * cols, b->data, out->data + r * cols, cols);
+        if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(b)) {
+            for (int64_t r = 0; r < rows; ++r) {
+                dispatch_vec_add(a->data + r * cols, b->data, out->data + r * cols, cols);
+            }
+        } else {
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t c = 0; c < cols; ++c) {
+                    out->data[r * cols + c] =
+                        a->data[r * a->strides[0] + c * a->strides[1]] +
+                        b->data[tensor_linear_to_offset(b, c)];
+                }
+            }
         }
     }
     return out;
@@ -2869,12 +3059,20 @@ F1uxTensor* f1ux_tensor_mul_new(const F1uxTensor* a, const F1uxTensor* b) {
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(a));
     g_cuda.sync_to_cpu(const_cast<F1uxTensor*>(b));
     if (a->numel == b->numel) {
-        for (int64_t i = 0; i < a->numel; ++i) out->data[i] = a->data[i] * b->data[i];
+        if (tensor_is_contiguous_impl(a) && tensor_is_contiguous_impl(b)) {
+            for (int64_t i = 0; i < a->numel; ++i) out->data[i] = a->data[i] * b->data[i];
+        } else {
+            for (int64_t i = 0; i < a->numel; ++i) {
+                out->data[i] = a->data[tensor_linear_to_offset(a, i)] * b->data[tensor_linear_to_offset(b, i)];
+            }
+        }
     } else {
         const int64_t rows = a->shape[0], cols = a->shape[1];
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t c = 0; c < cols; ++c)
-                out->data[r * cols + c] = a->data[r * cols + c] * b->data[c];
+                out->data[r * cols + c] =
+                    a->data[r * a->strides[0] + c * a->strides[1]] *
+                    b->data[tensor_linear_to_offset(b, c)];
     }
     return out;
 }

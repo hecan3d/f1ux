@@ -1,0 +1,85 @@
+import ml
+import mem
+
+fn abs_f32(x: f32) -> f32:
+    if x < 0.0:
+        return -x
+    return x
+
+fn main() -> i32:
+    # 1. Arena O(1) reset test
+    let a = mem.arena_create(65536)
+    let p1 = a.alloc[i64](16)
+    p1[0] = 42
+    let used1 = a.used()
+    a.reset()
+    let used2 = a.used()
+    if used1 <= 0 or used2 != 0:
+        print("FAIL: arena reset")
+        a.destroy()
+        return 1
+    a.destroy()
+
+    # 2. Strided tensor views: transpose + slice + reshape + matmul
+    let t = ml.zeros([3, 4])
+    # Fill t = [[0,1,2,3], [4,5,6,7], [8,9,10,11]]
+    let mut val: f32 = 0.0
+    for r in 0..3:
+        for c in 0..4:
+            t[r][c] = val
+            val += 1.0
+
+    if !ml.is_contiguous(t):
+        print("FAIL: base tensor should be contiguous")
+        return 1
+
+    # Zero-copy transpose -> [4, 3]
+    let tr = ml.tensor_transpose(t)
+    if ml.is_contiguous(tr):
+        print("FAIL: transposed tensor should not be contiguous")
+        return 1
+    if abs_f32(tr[2][1] - 6.0) > 0.0001:
+        print("FAIL: tr[2][1] expected 6.0, got ", tr[2][1])
+        return 1
+
+    # Zero-copy slice on transposed tensor -> rows 1..3, shape [2, 3]
+    # tr[1..3, 0..3] = [[1, 5, 9], [2, 6, 10]]
+    let sl = ml.tensor_slice(tr, 0, 1, 3)
+    if abs_f32(sl[0][0] - 1.0) > 0.0001 or abs_f32(sl[0][2] - 9.0) > 0.0001 or abs_f32(sl[1][1] - 6.0) > 0.0001:
+        print("FAIL: slice after transpose mismatch")
+        return 1
+
+    # Zero-copy mutation propagation (proves zero-copy!)
+    t[2][2] = 99.0
+    if abs_f32(sl[1][2] - 99.0) > 0.0001:
+        print("FAIL: zero-copy mutation did not propagate")
+        return 1
+    t[2][2] = 10.0
+
+    # Strided matmul: sl[2, 3] @ eye3[3, 2]
+    let rhs = ml.zeros([3, 2])
+    rhs[0][0] = 1.0
+    rhs[1][1] = 1.0
+    rhs[2][0] = 1.0
+    let mm = sl @ rhs
+    # row 0: [1+9, 5] = [10, 5]; row 1: [2+10, 6] = [12, 6]
+    if abs_f32(mm[0][0] - 10.0) > 0.0001 or abs_f32(mm[0][1] - 5.0) > 0.0001 or abs_f32(mm[1][0] - 12.0) > 0.0001 or abs_f32(mm[1][1] - 6.0) > 0.0001:
+        print("FAIL: strided matmul mismatch")
+        return 1
+
+    # Contiguous reshape view
+    let rsh = ml.tensor_reshape(t, 2, 6)
+    if abs_f32(rsh[1][0] - 6.0) > 0.0001:
+        print("FAIL: tensor_reshape")
+        return 1
+
+    # Destroy views & owned tensors cleanly
+    f1ux_tensor_destroy(rsh)
+    f1ux_tensor_destroy(mm)
+    f1ux_tensor_destroy(rhs)
+    f1ux_tensor_destroy(sl)
+    f1ux_tensor_destroy(tr)
+    f1ux_tensor_destroy(t)
+
+    print("ARENA AND STRIDED TENSORS PASSED")
+    return 0

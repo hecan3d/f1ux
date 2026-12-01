@@ -2735,6 +2735,10 @@ private:
         add("f1ux_attention_step_into",{tns, tns, tns, i64, i64, i64, i64, tns}, vd);
         add("f1ux_ml_gpu_sync",        {},                vd);
         add("f1ux_ml_to_cpu",          {tns},             vd);
+        add("f1ux_tensor_is_contiguous", {tns},           bl);
+        add("f1ux_tensor_slice",       {tns, i64, i64, i64}, tns);
+        add("f1ux_tensor_transpose_view", {tns},          tns);
+        add("f1ux_tensor_reshape_view", {tns, i64, i64},  tns);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
         add("f1ux_gfx_quit",           {},                vd);
@@ -3139,7 +3143,8 @@ private:
                     }
                     if (ns == "ml") {
                         if (e.op == "has_cuda" || e.op == "has_rocm" || e.op == "set_device" ||
-                            e.op == "save_safetensors" || e.op == "load_safetensors_into") {
+                            e.op == "save_safetensors" || e.op == "load_safetensors_into" ||
+                            e.op == "is_contiguous") {
                             e.inferred_type = F1uxType::make(TypeKind::Bool);
                         } else if (e.op == "device") {
                             e.inferred_type = F1uxType::make(TypeKind::Str);
@@ -3182,7 +3187,9 @@ private:
                                    e.op == "rms_norm" ||
                                    e.op == "softmax" || e.op == "rope" || e.op == "rope_neox" || e.op == "embedding" ||
                                    e.op == "load_safetensors" || e.op == "attention_step" ||
-                                   e.op == "reshape_2d" || e.op == "dequant_q8_0" ||
+                                   e.op == "reshape_2d" || e.op == "tensor_slice" ||
+                                   e.op == "tensor_transpose" || e.op == "tensor_reshape" ||
+                                   e.op == "dequant_q8_0" ||
                                    e.op == "dequant_q4_k" || e.op == "dequant_q6_k" ||
                                    e.op == "matmul_q8_0" || e.op == "matmul_q4_k" || e.op == "matmul_q6_k") {
                             e.inferred_type = F1uxType::make_tensor({});
@@ -5519,7 +5526,9 @@ private:
                     e.op == "add_inplace" || e.op == "mul_inplace" ||
                     e.op == "rope_inplace" || e.op == "rope_neox_inplace" ||
                     e.op == "softmax_inplace" || e.op == "attention_step_into" ||
-                    e.op == "gpu_sync" || e.op == "to_cpu") {
+                    e.op == "gpu_sync" || e.op == "to_cpu" ||
+                    e.op == "is_contiguous" || e.op == "tensor_slice" ||
+                    e.op == "tensor_transpose" || e.op == "tensor_reshape") {
                     if (e.op == "add") e.str_val = "f1ux_tensor_add_new";
                     else if (e.op == "mul") e.str_val = "f1ux_tensor_mul_new";
                     else if (e.op == "scale") e.str_val = "f1ux_tensor_scale_new";
@@ -5573,6 +5582,10 @@ private:
                     else if (e.op == "attention_step_into") e.str_val = "f1ux_attention_step_into";
                     else if (e.op == "gpu_sync") e.str_val = "f1ux_ml_gpu_sync";
                     else if (e.op == "to_cpu") e.str_val = "f1ux_ml_to_cpu";
+                    else if (e.op == "is_contiguous") e.str_val = "f1ux_tensor_is_contiguous";
+                    else if (e.op == "tensor_slice") e.str_val = "f1ux_tensor_slice";
+                    else if (e.op == "tensor_transpose") e.str_val = "f1ux_tensor_transpose_view";
+                    else if (e.op == "tensor_reshape") e.str_val = "f1ux_tensor_reshape_view";
                     else e.str_val = "f1ux_load_safetensors_into";
                     return emit_call(e, agg_dest_off, err);
                 }

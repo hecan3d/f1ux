@@ -554,6 +554,7 @@ int cmd_doc(const std::string& mod) {
          "  In-place: ml.rms_norm_into / silu_inplace / silu_mul_into / add_inplace / mul_inplace\n"
          "            ml.rope_inplace / rope_neox_inplace / softmax_inplace / attention_step_into\n"
          "            ml.matmul_q4_k_into / matmul_q6_k_into / matmul_q8_0_into | ml.gpu_sync() / to_cpu(t)\n"
+         "  Views:    ml.tensor_slice(t, dim, start, end) | ml.tensor_transpose(t) | ml.tensor_reshape(t, r, c) | ml.is_contiguous(t)\n"
          "  ml.tokenizer_load(gguf: ptr) -> ptr | ml.tokenizer_encode / decode\n"
          "  Training: ml.grad(t) -> tensor | ml.zero_grad(t) | ml.seed(seed)\n"
          "  Backward: ml.matmul_backward / add_backward / bias_add_backward\n"

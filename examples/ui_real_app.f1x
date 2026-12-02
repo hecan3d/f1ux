@@ -1,0 +1,127 @@
+import gfx
+import math
+
+fn on_action_generate():
+    print("[UI] Generate triggered!")
+
+fn on_preset_clicked():
+    print("[UI] Preset clicked!")
+
+fn on_pause_clicked():
+    print("[UI] Pause clicked (use checkbox to toggle)")
+
+fn on_resume_clicked():
+    print("[UI] Resume clicked (use checkbox to toggle)")
+
+ui ControlPanel(steps: *int, radius: *float, speed: *float, animate: *bool, show_grid: *bool, connect_lines: *bool, progress: float) {
+    col(padding: 16, gap: 10, w: 340, h: 560, bg: 0x1B1E28FF) {
+        label("F1ux Studio", size: 22, color: 0xF8FAFCFF)
+        label("Declarative UI + Live Preview", size: 13, color: 0x94A3B8FF)
+
+        col(padding: 10, gap: 8, bg: 0x242836FF) {
+            label("Parameters", size: 15, color: 0xE2E8F0FF)
+            slider("Nodes", bind: steps, min: 3, max: 32)
+            slider("Radius", bind: radius, min: 40.0, max: 180.0)
+            slider("Speed", bind: speed, min: 0.0, max: 4.0)
+        }
+
+        col(padding: 10, gap: 6, bg: 0x242836FF) {
+            label("Display Options", size: 15, color: 0xE2E8F0FF)
+            checkbox("Animate", bind: animate)
+            checkbox("Show Grid", bind: show_grid)
+            checkbox("Connect Lines", bind: connect_lines)
+        }
+
+        col(padding: 10, gap: 6, bg: 0x242836FF) {
+            label("Cycle Progress", size: 13, color: 0x94A3B8FF)
+            progressbar(value: progress, height: 10)
+        }
+
+        row(gap: 8) {
+            button("Action", on_click: on_action_generate)
+            if (animate) {
+                button("Running", on_click: on_pause_clicked)
+            } else {
+                button("Paused", on_click: on_resume_clicked)
+            }
+        }
+
+        label("Quick Presets", size: 13, color: 0x94A3B8FF)
+        row(gap: 6, padding: 6, bg: 0x242836FF) {
+            for i in 0..3 {
+                button("Preset", on_click: on_preset_clicked)
+            }
+        }
+    }
+}
+
+fn main() -> i32:
+    let win = gfx.Window("F1ux UI Studio - Declarative Markup", 960, 600)
+
+    let mut steps: i32 = 12
+    let mut radius: f32 = 130.0
+    let mut speed: f32 = 1.2
+    let mut animate: bool = true
+    let mut show_grid: bool = true
+    let mut connect_lines: bool = true
+    let mut phase: f32 = 0.0
+
+    let bg_color    = gfx.rgb(15, 17, 23)
+    let panel_bg    = gfx.rgb(22, 25, 34)
+    let grid_col    = gfx.rgba(55, 65, 85, 90)
+    let line_col    = gfx.rgba(99, 102, 241, 160)
+    let node_col    = gfx.rgb(56, 189, 248)
+    let center_col  = gfx.rgb(244, 114, 182)
+    let text_col    = gfx.rgb(226, 232, 240)
+
+    while win.is_open():
+        let dt: f32 = win.delta_time()
+        if animate:
+            phase += dt * speed
+            if phase > 6.283185:
+                phase -= 6.283185
+
+        let progress: f32 = phase / 6.283185
+
+        win.clear(bg_color)
+
+        # Right-side live viewport background
+        win.draw_rect(368.0, 20.0, 572.0, 560.0, panel_bg, 12.0)
+
+        if show_grid:
+            for gx in 0..10:
+                let x: f32 = 400.0 + gx * 56.0
+                win.draw_line(x, 30.0, x, 570.0, 1.0, grid_col)
+            for gy in 0..10:
+                let y: f32 = 40.0 + gy * 54.0
+                win.draw_line(380.0, y, 930.0, y, 1.0, grid_col)
+
+        let cx: f32 = 654.0
+        let cy: f32 = 300.0
+        let n: i32 = steps
+        let step_ang: f32 = 6.283185 / n
+
+        for i in 0..n:
+            let a1: f32 = phase + i * step_ang
+            let x1: f32 = cx + math.cos(a1) * radius
+            let y1: f32 = cy + math.sin(a1) * radius
+
+            if connect_lines:
+                let a2: f32 = phase + (i + 1) * step_ang
+                let x2: f32 = cx + math.cos(a2) * radius
+                let y2: f32 = cy + math.sin(a2) * radius
+                win.draw_line(x1, y1, x2, y2, 2.0, line_col)
+                win.draw_line(cx, cy, x1, y1, 1.0, grid_col)
+
+            win.draw_circle(x1, y1, 7.0, node_col)
+
+        win.draw_circle(cx, cy, 10.0, center_col)
+        win.text("Live Viewport", 386.0, 34.0, 16.0, text_col)
+
+        # Declarative UI Markup Panel (left side)
+        ControlPanel(&steps, &radius, &speed, &animate, &show_grid, &connect_lines, progress)
+
+        win.present()
+
+    win.close()
+    return 0

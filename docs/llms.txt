@@ -1,4 +1,4 @@
-# F1ux Language Reference for AI / LLMs (v1.2)
+# F1ux Language Reference for AI / LLMs (v1.3)
 
 F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python-like 4-space indentation, zero GC, linear arenas, AVX2 tensors, and built-in graphics.
 
@@ -83,6 +83,7 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
   - `io.file_exists(path: str) -> bool`
   - `io.mkdir(path: str) -> bool`, `io.is_dir(path: str) -> bool`, `io.remove(path: str) -> bool` (file/empty dir), `io.remove_tree(rel_path: str) -> bool` (workspace-relative only), `io.remove_tree_in(root_dir: str, path: str) -> bool`
   - `io.copy_file(src: str, dst: str) -> bool`, `io.list_dir(path: str, arena: ptr[Arena]) -> slice[str]`, `io.sha256(path: str, arena: ptr[Arena]) -> str`, `io.last_error() -> str`
+  - **Zero-copy mmap:** `io.mmap_open(path: str) -> ptr[void]`, `io.mmap_size(mf) -> i64`, `io.mmap_data(mf) -> ptr[u8]`, `io.mmap_close(mf)`
 
 ### `import math`
 - Scalars: `math.abs(x)`, `math.min(a, b)`, `math.max(a, b)`, `math.clamp(x, lo, hi)`, `math.sqrt(x)`, `math.sin(x)`, `math.cos(x)`, `math.tan(x)`, `math.floor(x)`, `math.ceil(x)`
@@ -96,14 +97,36 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 - Transformer / LLM ops: `ml.add(a, b)`, `ml.mul(a, b)`, `ml.scale(a, s)`, `ml.transpose(a)`, `ml.reshape_2d(a, rows, cols)`, `ml.silu(a)`, `ml.rms_norm(x, w, eps)`, `ml.softmax(a)`, `ml.rope(x, pos, theta)` (interleaved pairs `2*i, 2*i+1`), `ml.rope_neox(x, pos, theta)` (split-half `i, i+head_dim/2` for Qwen2/Qwen3 — reshape `[1, n_heads * head_dim]` to `[n_heads, head_dim]` first), `ml.embedding(table, id)`, `ml.argmax(a) -> i64`
 - KV-cache & GQA: `ml.kv_cache_update(cache, pos, vec)`, `ml.attention_step(q, k_cache, v_cache, pos, n_q_heads, n_kv_heads, head_dim)`
 - Weights & Tokenizer: `ml.load_safetensors(path, tensor_name)`, `ml.dequant_q8_0(raw: slice[u8], rows, cols)`, `ml.dequant_q4_k(raw: slice[u8], rows, cols)`, `ml.dequant_q6_k(raw: slice[u8], rows, cols)`, `ml.matmul_q8_0(a, w_q8: slice[u8], out_features)`, `ml.matmul_q4_k(a, w_q4: slice[u8], out_features)`, `ml.matmul_q6_k(a, w_q6: slice[u8], out_features)`, `ml.tokenizer_load(path) -> ptr[void]`, `ml.tokenizer_encode(tok, text, arena) -> slice[i64]`, `ml.tokenizer_decode(tok, id) -> str`
+- Zero-alloc / In-place ops & GPU control: `ml.rms_norm_into(x, w, eps, out)`, `ml.silu_mul_into(g, u, out)`, `ml.rope_inplace(x, pos, theta)`, `ml.rope_neox_inplace(x, pos, theta)`, `ml.attention_step_into(q, kc, vc, pos, n_q_heads, n_kv_heads, head_dim, out)`, `ml.add_inplace(a, b)`, `ml.silu_inplace(a)`, `ml.gpu_sync()`, `ml.to_cpu(t)`
+- Zero-copy Strided Views: `ml.tensor_slice(t, dim: i64, start: i64, end: i64)`, `ml.tensor_transpose(t)`, `ml.tensor_reshape(t, rows: i64, cols: i64)`, `ml.is_contiguous(t) -> bool`
+- Training & Autograd: `ml.seed(s: i64)`, `ml.grad(t) -> tensor`, `ml.zero_grad(t)`, `ml.matmul_backward(a, b, d_out, da, db)`, `ml.rmsnorm_backward(x, w, d_out, eps, dx, dw)`, `ml.mse_loss(pred, target) -> f32`, `ml.mse_loss_backward(pred, target, d_pred)`, `ml.cross_entropy_loss(logits, targets: slice[i64]) -> f32`, `ml.cross_entropy_loss_backward(logits, targets: slice[i64], d_logits)`, `ml.sgd_create(lr: f32) -> ptr[void]`, `ml.sgd_step(opt, params: slice[tensor])`, `ml.sgd_set_lr(opt, lr: f32)`, `ml.sgd_destroy(opt)`, `ml.adamw_create(lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) -> ptr[void]`, `ml.adamw_step(opt, params: slice[tensor])`, `ml.adamw_set_lr(opt, lr: f32)`, `ml.adamw_destroy(opt)`, `ml.clip_grad_norm(params: slice[tensor], max_norm: f32) -> f32`
 
 ### `import gfx` and `import input`
 - `let win = gfx.Window(title: str, width: i32, height: i32)`
 - `win.is_open() -> bool`, `win.clear(color: vec4)`, `win.present()`, `win.close()`
-- `win.draw_rect(x, y, w, h, color, radius=0.0)`, `win.text(str, x, y, size=18.0, color=gfx.Color.White)`
+- `win.draw_rect(x, y, w, h, color, radius=0.0)`, `win.draw_circle(x, y, radius, color)`, `win.draw_line(x1, y1, x2, y2, thickness=1.0, color=White)`, `win.text(str, x, y, size=18.0, color=gfx.Color.White)`
 - `win.delta_time() -> f32`, `win.fps() -> i32`, `win.width() -> i32`, `win.height() -> i32`
 - `gfx.rgb(r, g, b)`, `gfx.rgba(r, g, b, a)`, `gfx.color(r, g, b, a)`, `gfx.Color.Black/White/Orange/Cyan/...`
 - `input.key_down(Key.W) -> bool`, `input.key_pressed(Key.Space) -> bool`, `input.mouse_down(btn) -> bool`, `input.mouse_pressed(btn) -> bool`, `input.mouse_pos() -> vec2`, `input.mouse_delta() -> vec2`, `input.mouse_wheel() -> f32`
+- **2-Pass UI Layout Engine (immediate-mode):**
+  - `gfx.begin_col(padding, gap, w, h, bg)` / `gfx.end_col()`, `gfx.begin_row(padding, gap, w, h, bg)` / `gfx.end_row()`
+  - `gfx.label(text, size, color)`, `gfx.button(id: str, text: str) -> bool`
+  - `gfx.slider_float(id: str, label: str, val_ptr: ptr[f32], min: f32, max: f32) -> bool`
+  - `gfx.slider_int(id: str, label: str, val_ptr: ptr[i32], min: i32, max: i32) -> bool`
+  - `gfx.checkbox(id: str, label: str, checked_ptr: ptr[bool]) -> bool`
+  - `gfx.progressbar(progress: f32, height: f32)`, `gfx.push_id(id: i64)`, `gfx.pop_id()`
+
+### Declarative UI Markup (`ui ... { ... }`)
+Compiles at parse time to native `gfx_*` calls with zero runtime overhead. Uses `{ }` braces, `*T` pointer syntax, and `int`/`float` aliases (`i32`/`f32`):
+- **Declaration:** `ui Panel(steps: *int, cfg: *float, active: *bool, progress: float) { ... }` (called like a regular function `Panel(&steps, &cfg, &active, progress)`).
+- **Containers:** `col(padding:, gap:, w:/width:, h:/height:, bg:/bg_color:) { ... }`, `row(...) { ... }`. Hex colors (`0xRRGGBBAA`) lower to `f1ux_color_hex`.
+- **Widgets:**
+  - `label("Text", size: 18, color: 0xFFFFFFFF)`
+  - `button("Run", on_click: fn_name)` (calls `fn_name()` when clicked)
+  - `slider("Steps", bind: steps, min: 1, max: 50)` (`bind:` must be `*int`/`*i32` or `*float`/`*f32`)
+  - `checkbox("FP16", bind: active)` (`bind:` must be `*bool`)
+  - `progressbar(value: progress, height: 8)`
+- **Control flow:** `if (cond) { ... } else { ... }`, `for i in 0..3 { ... }` (auto-pushes/pops loop ID via `gfx_push_id`/`gfx_pop_id`). Unknown attributes or invalid `bind:` pointer types fail with `Error[E004]`.
 
 ### `import strings`
 - `strings.contains(s: str, sub: str) -> bool`, `strings.starts_with(s: str, prefix: str) -> bool`

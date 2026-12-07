@@ -1,0 +1,57 @@
+# EXPECT_OUT: PHYSICS_RAYCAST_OK
+import math
+import gfx3d
+
+fn main() -> i32:
+    let b1 = math.AABB(min: vec3(-1.0, -1.0, -1.0), max: vec3(1.0, 1.0, 1.0))
+    let b2 = math.AABB(min: vec3(0.5, 0.5, 0.5), max: vec3(2.5, 2.5, 2.5))
+    let b3 = math.AABB(min: vec3(5.0, 5.0, 5.0), max: vec3(6.0, 6.0, 6.0))
+
+    if not math.check_aabb(b1, b2):
+        print("FAIL aabb12")
+        return 1
+    if math.check_aabb(b1, b3):
+        print("FAIL aabb13")
+        return 1
+
+    let s1 = math.Sphere(center: vec3(0.0, 0.0, 0.0), radius: 1.0)
+    let s2 = math.Sphere(center: vec3(1.5, 0.0, 0.0), radius: 1.0)
+    let s3 = math.Sphere(center: vec3(10.0, 0.0, 0.0), radius: 1.0)
+    if not math.check_sphere(s1, s2):
+        print("FAIL sph12")
+        return 1
+    if math.check_sphere(s1, s3):
+        print("FAIL sph13")
+        return 1
+    if not math.check_aabb_sphere(b1, s2):
+        print("FAIL aabb_sph")
+        return 1
+    if math.check_aabb_sphere(b1, s3):
+        print("FAIL aabb_sph_far")
+        return 1
+
+    let ray = math.Ray(origin: vec3(0.0, 0.0, 5.0), dir: vec3(0.0, 0.0, -1.0))
+    let h_box = math.raycast_aabb(ray, b1)
+    if not h_box.hit:
+        print("FAIL ray_aabb_hit")
+        return 1
+    if h_box.distance < 3.99 or h_box.distance > 4.01:
+        print("FAIL ray_aabb_dist")
+        return 1
+
+    let h_sph = math.raycast_sphere(ray, s1)
+    if not h_sph.hit:
+        print("FAIL ray_sph_hit")
+        return 1
+    if h_sph.distance < 3.99 or h_sph.distance > 4.01:
+        print("FAIL ray_sph_dist")
+        return 1
+
+    let cam = gfx3d.Camera(pos: vec3(0.0, 0.0, 5.0), target: vec3(0.0, 0.0, 0.0))
+    let r_scr = gfx3d.screen_to_ray(0 as ptr[void], cam, vec2(640.0, 360.0))
+    if r_scr.dir.z > -0.9:
+        print("FAIL screen_to_ray", r_scr.dir.x, r_scr.dir.y, r_scr.dir.z)
+        return 1
+
+    print("PHYSICS_RAYCAST_OK")
+    return 0

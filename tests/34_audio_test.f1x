@@ -1,0 +1,34 @@
+# EXPECT_OUT: audio_test_ok
+import audio
+
+fn main() -> i32:
+    let ok = audio.init()
+    defer audio.shutdown()
+    audio.set_master_volume(0.75)
+
+    let snd = audio.load_sound("missing_sfx.wav")
+    defer snd.destroy()
+    snd.set_volume(0.5)
+    snd.set_pitch(1.25)
+    snd.play()
+    snd.stop()
+
+    let mus = audio.load_music("missing_bgm.ogg")
+    defer mus.destroy()
+    mus.set_loop(true)
+    mus.set_volume(0.6)
+    mus.play()
+    let playing = mus.is_playing()
+    mus.pause()
+    mus.stop()
+
+    if ok:
+        print("audio_init=true")
+    else:
+        print("audio_init=false")
+    if playing:
+        print("playing=true")
+    else:
+        print("playing=false")
+    print("audio_test_ok")
+    return 0

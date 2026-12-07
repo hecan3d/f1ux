@@ -89,12 +89,18 @@ std::string find_libruntime(f1ux::TargetPlatform target,
     fs::path sokol_dir = fs::exists(sokol_local / "sokol_gfx.h") ? sokol_local : sokol_fetch;
 
     std::vector<std::string> objs;
-    const std::vector<std::string> units = {"rt_mem.cpp", "rt_ml.cpp", "rt_io.cpp", "rt_gfx.cpp"};
+    const std::vector<std::string> units = {
+        "rt_mem.cpp", "rt_ml.cpp", "rt_io.cpp", "rt_gfx.cpp", "rt_gfx3d.cpp",
+        "rt_audio.cpp", "rt_math.cpp", "rt_thread.cpp", "rt_net.cpp", "rt_strings.cpp", "rt_os.cpp", "rt_json.cpp",
+        "third_party/ufbx.c"
+    };
     for (const auto& u : units) {
         const fs::path cpp_path = rt_src / u;
-        const fs::path obj_path = cache_dir / (u + ".o");
+        const fs::path obj_path = cache_dir / (fs::path(u).filename().string() + ".o");
+        const bool is_c = (cpp_path.extension() == ".c");
         std::ostringstream cmd;
-        cmd << "\"" << driver << "\" c++ -std=c++20 -O2 -target " << triple
+        cmd << "\"" << driver << "\" " << (is_c ? "cc -std=c11" : "c++ -std=c++20")
+            << " -O2 -target " << triple
             << " -I\"" << rt_inc.string() << "\"";
         if (fs::exists(sokol_dir)) {
             cmd << " -I\"" << sokol_dir.string() << "\""
@@ -134,13 +140,13 @@ std::string find_libruntime(f1ux::TargetPlatform target,
 bool expr_uses_gfx(const f1ux::Expr* e) {
     if (!e) return false;
     if (e->kind == f1ux::Expr::Kind::MethodCall && e->lhs && e->lhs->kind == f1ux::Expr::Kind::Var &&
-        (e->lhs->str_val == "gfx" || e->lhs->str_val == "input")) {
+        (e->lhs->str_val == "gfx" || e->lhs->str_val == "gfx3d" || e->lhs->str_val == "input")) {
         return true;
     }
     if (e->kind == f1ux::Expr::Kind::Call || e->kind == f1ux::Expr::Kind::Var) {
         const std::string& n = e->str_val;
-        if (n.rfind("f1ux_gfx_", 0) == 0 || n.rfind("gfx_", 0) == 0 ||
-            n.rfind("f1ux_draw_", 0) == 0 ||
+        if (n.rfind("f1ux_gfx_", 0) == 0 || n.rfind("f1ux_gfx3d_", 0) == 0 ||
+            n.rfind("gfx_", 0) == 0 || n.rfind("f1ux_draw_", 0) == 0 ||
             n.rfind("f1ux_ui_", 0) == 0 || n.rfind("f1ux_begin_", 0) == 0 ||
             n.rfind("f1ux_end_", 0) == 0 || n.rfind("f1ux_key_", 0) == 0 ||
             n.rfind("f1ux_mouse_", 0) == 0 || n == "f1ux_delta_time" ||
@@ -182,12 +188,22 @@ bool module_uses_gfx(const f1ux::ModuleAST& mod) {
     return false;
 }
 
+bool module_uses_audio(const f1ux::ModuleAST& mod) {
+    for (const auto& m : mod.imported_modules) {
+        if (m == "audio") return true;
+    }
+    return false;
+}
+
 void append_platform_runtime_libs(std::ostringstream& cmd,
                                   f1ux::TargetPlatform target,
-                                  bool with_gfx) {
+                                  bool with_gfx,
+                                  bool with_audio) {
     if (target == f1ux::TargetPlatform::WindowsX64) {
         if (with_gfx) {
             cmd << " -ld3d11 -ldxgi -luser32 -lgdi32 -lshell32 -lole32";
+        } else if (with_audio) {
+            cmd << " -lole32";
         }
         cmd << " -lws2_32 -lshell32";
     } else if (target == f1ux::TargetPlatform::MacosX64) {
@@ -199,6 +215,9 @@ void append_platform_runtime_libs(std::ostringstream& cmd,
             }
 #endif
             cmd << " -framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL";
+        }
+        if (with_audio) {
+            cmd << " -framework CoreAudio -framework AudioToolbox";
         }
     } else {
         if (with_gfx) {
@@ -214,7 +233,8 @@ bool link_executable(const std::string& obj_path,
                      const f1ux::F1uxProjectConfig& cfg,
                      const f1ux::ModuleAST& mod,
                      const std::string& driver,
-                     std::string& out_error) {
+                     std::string& out_error,
+                     bool is_shared = false) {
     if (driver.empty()) {
         out_error = "No linker driver found (install 'zig' or 'clang' + 'lld')";
         return false;
@@ -237,6 +257,14 @@ bool link_executable(const std::string& obj_path,
     }
 
     cmd << " -O" << std::clamp(cfg.opt_level, 0, 3);
+    if (is_shared) {
+        cmd << " -shared";
+        if (cfg.target == f1ux::TargetPlatform::LinuxX64) {
+            cmd << " -Wl,--export-dynamic";
+        } else if (cfg.target == f1ux::TargetPlatform::MacosX64) {
+            cmd << " -Wl,-undefined,dynamic_lookup";
+        }
+    }
     cmd << " \"" << obj_path << "\" \"" << runtime_lib << "\"";
 
     for (const auto& dir : cfg.lib_paths) {
@@ -269,7 +297,7 @@ bool link_executable(const std::string& obj_path,
     if (driver == "clang") {
         cmd << " -lstdc++";
     }
-    append_platform_runtime_libs(cmd, cfg.target, module_uses_gfx(mod));
+    append_platform_runtime_libs(cmd, cfg.target, module_uses_gfx(mod), module_uses_audio(mod));
     cmd << " -o \"" << out_exe << "\"";
 
     const int rc = exec_command(cmd.str());
@@ -398,7 +426,8 @@ bool build_project_internal(const f1ux::F1uxProjectConfig& cfg,
                             bool emit_asm_only,
                             bool build_lib,
                             bool link_nostdlib,
-                            fs::path& out_artifact_path) {
+                            fs::path& out_artifact_path,
+                            bool build_shared = false) {
     const fs::path root(cfg.root_dir.empty() ? "." : cfg.root_dir);
     const fs::path entry_path = fs::path(cfg.entry).is_absolute() ? fs::path(cfg.entry) : (root / cfg.entry);
 
@@ -422,7 +451,7 @@ bool build_project_internal(const f1ux::F1uxProjectConfig& cfg,
     opts.target           = cfg.target;
     opts.opt_level        = cfg.opt_level;
     opts.simd             = cfg.simd;
-    opts.build_static_lib = build_lib;
+    opts.build_static_lib = build_lib || build_shared;
     opts.freestanding     = cfg.freestanding;
     opts.kernel_mode      = cfg.kernel_mode;
     opts.compiler_driver  = f1ux::Codegen::find_cross_toolchain();
@@ -487,14 +516,21 @@ bool build_project_internal(const f1ux::F1uxProjectConfig& cfg,
         return false;
     }
 
-    const fs::path exe_path = build_dir / (cfg.name + f1ux::Codegen::executable_extension(cfg.target));
-    if (!link_executable(obj_path.string(), exe_path.string(), rt_lib, cfg, mod, opts.compiler_driver, err)) {
+    std::string out_ext = f1ux::Codegen::executable_extension(cfg.target);
+    if (build_shared) {
+        if (cfg.target == f1ux::TargetPlatform::WindowsX64) out_ext = ".dll";
+        else if (cfg.target == f1ux::TargetPlatform::MacosX64) out_ext = ".dylib";
+        else out_ext = ".so";
+    }
+    const fs::path exe_path = build_dir / (cfg.name + out_ext);
+    if (!link_executable(obj_path.string(), exe_path.string(), rt_lib, cfg, mod, opts.compiler_driver, err, build_shared)) {
         std::cerr << "Link error: " << err << "\n";
         return false;
     }
 
     out_artifact_path = exe_path;
-    std::cout << "Built [" << tname << ", O" << cfg.opt_level << "]: " << exe_path.string() << "\n";
+    std::cout << (build_shared ? "Built shared [" : "Built [")
+              << tname << ", O" << cfg.opt_level << "]: " << exe_path.string() << "\n";
     return true;
 }
 
@@ -573,27 +609,55 @@ int cmd_doc(const std::string& mod) {
          "  strings.starts_with(s: str, prefix: str) -> bool\n"
          "  strings.trim(s: str) -> str\n"
          "  strings.split(s: str, delim: str, arena: ptr) -> slice[str]\n"
-         "  strings.parse_i64(s: str) -> i64 | strings.parse_f32(s: str) -> f32\n"},
+         "  strings.parse_i64(s: str) -> i64 | strings.parse_f32(s: str) -> f32\n"
+         "  strings.from_i64(val: i64, ar: ptr) -> str | strings.from_f32(val: f32, prec: i32, ar: ptr) -> str\n"
+         "  strings.concat(a: str, b: str, ar: ptr) -> str\n"},
         {"os", "Process args, env & shell",
          "  os.args() -> slice[str] | os.env(name: str) -> str | os.exit(code: i32)\n"
          "  f1ux_run_command(cmd: str) -> i32\n"},
         {"gfx", "2D/3D Window, Sokol rendering & 2-pass UI Layout Engine",
-         "  gfx.create_window(w: i32, h: i32, title: str) -> ptr\n"
+         "  gfx.Window(title: str, w: i32, h: i32) -> ptr\n"
          "  win.is_open() -> bool | win.clear(color: vec4) | win.present() | win.close()\n"
-         "  gfx.draw_text(win, text, x, y, size, color) | draw_rect | draw_circle | draw_line\n"
+         "  win.draw_rect / draw_circle / draw_line / text\n"
+         "  Sprites: gfx.load_texture(path: str) -> Texture2D (.destroy())\n"
+         "           win.draw_texture(tex, x, y, w, h, tint?) | win.draw_sprite(tex, sx, sy, sw, sh, dx, dy, dw, dh, rot?, tint?)\n"
+         "  Cam2D:   gfx.Camera2D(target: vec2, offset: vec2, zoom=1.0, rotation=0.0) | gfx.begin_2d(cam) / gfx.end_2d()\n"
          "  Layout: gfx.begin_row(padding, gap, w, h, bg) / gfx.end_row()\n"
          "          gfx.begin_col(padding, gap, w, h, bg) / gfx.end_col()\n"
          "  Widgets: gfx.label(text, size, color) | gfx.button(id, text) -> bool\n"
          "           gfx.slider_float(id, label, val_ptr, min, max) -> bool | gfx.slider_int(...)\n"
          "           gfx.checkbox(id, label, checked_ptr) -> bool | gfx.progressbar(progress, h)\n"},
-        {"input", "Keyboard & mouse state",
-         "  input.is_key_down(key: i32) -> bool | is_key_pressed(key: i32) -> bool\n"
-         "  input.mouse_pos() -> vec2 | input.is_mouse_down(btn: i32) -> bool\n"},
-        {"math", "Math & linear algebra",
-         "  sqrt, sin, cos, tan, exp, log, pow, abs, min, max, clamp, lerp\n"},
+        {"gfx3d", "Native 3D rendering (OBJ, FBX, Skinning, Textures, Custom Shaders)",
+         "  Structs: gfx3d.Camera(pos, target, up, fov, near, far), Mesh, SkinnedMesh, Texture, Shader\n"
+         "  Frame:   gfx3d.begin(win, cam) / gfx3d.end() | gfx3d.wireframe(enabled)\n"
+         "  Lights:  gfx3d.ambient(color, intensity) | light_dir(dir, color, intensity)\n"
+         "           gfx3d.light_point(pos, color, radius, intensity)\n"
+         "  Meshes:  mesh_create(...) | mesh_cube(size) | mesh_sphere(r, rings) | mesh_plane(w, d)\n"
+         "           load_obj(path, ar) | load_fbx(path, ar) | load_skinned_fbx(path, ar) -> SkinnedMesh | load_texture(path)\n"
+         "           SkinnedMesh: .update(anim_index: i32, time: f32) | .destroy()\n"
+         "  Shaders: shader_load(vs, fs) | shader_from_source(vs, fs) | use_shader(sh) | use_shader_default()\n"
+         "  Draw:    draw_mesh(m, pos, rot, scale, color) | draw_skinned_mesh(sm, pos, rot, scale, color)\n"
+         "           draw_mesh_tex(...) | draw_mesh_mat(...) | draw_line_3d(p1, p2, color) | draw_grid(slices, spacing)\n"
+         "  Raycast: gfx3d.screen_to_ray(win, cam, screen_pos: vec2) -> Ray\n"},
+        {"input", "Keyboard, mouse & gamepad state",
+         "  input.key_down(key: i32) -> bool | key_pressed(key: i32) -> bool\n"
+         "  input.mouse_pos() -> vec2 | mouse_down(btn: i32) -> bool | mouse_pressed(btn: i32) -> bool\n"
+         "  input.gamepad_connected(pad_id=0) -> bool | gamepad_button(pad_id, btn) -> bool | gamepad_axis(pad_id, axis) -> f32\n"},
+        {"math", "Math, linear algebra, collisions & PRNG",
+         "  sqrt, sin, cos, tan, exp, log, pow, abs, min, max, clamp, lerp, dot, cross, length, normalize\n"
+         "  Collisions: AABB(min, max), Sphere(center, radius), Ray(origin, dir), RayHit(hit, distance, point, normal)\n"
+         "              check_aabb(a, b) | check_sphere(a, b) | check_aabb_sphere(box, s)\n"
+         "              raycast_aabb(ray, box) -> RayHit | raycast_sphere(ray, s) -> RayHit\n"
+         "  PRNG:       seed(s: i64) | rand_i32(min, max) -> i32 | rand_f32() -> f32 | rand_range(min, max) -> f32\n"},
         {"thread", "OS threads & mutexes",
          "  thread.spawn(fn_ptr, arg: ptr) -> ptr | thread.join(t: ptr)\n"
-         "  thread.mutex_create() -> ptr | mutex_lock | mutex_unlock | mutex_destroy\n"}
+         "  thread.mutex_create() -> ptr | mutex_lock | mutex_unlock | mutex_destroy\n"},
+        {"audio", "Sound effects & streaming music (miniaudio)",
+         "  audio.init() -> bool | audio.shutdown() | audio.set_master_volume(vol: f32)\n"
+         "  audio.load_sound(path: str) -> Sound\n"
+         "    Sound: .play() | .stop() | .set_volume(vol: f32) | .set_pitch(p: f32) | .destroy()\n"
+         "  audio.load_music(path: str) -> Music\n"
+         "    Music: .play() | .pause() | .stop() | .set_loop(loop: bool) | .set_volume(vol: f32) | .is_playing() -> bool | .destroy()\n"}
     };
     if (mod.empty()) {
         std::cout << "F1ux Standard Library Modules (run 'f1ux doc <module>' for signatures):\n\n";
@@ -623,10 +687,10 @@ void print_usage() {
               << "Usage:\n"
               << "  f1ux new <name>                                Create a new project\n"
               << "  f1ux build [--target <os-arch>] [--release]    Build project from project.f1xproj\n"
-              << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib] [--project <path>]\n"
+              << "             [--lib] [--shared] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib] [--project <path>]\n"
               << "  f1ux run   [<file.f1x>] [--target <os-arch>] [--release]    Build and run project or file\n"
               << "  f1ux compile <file.f1x> [-o <out>] [--target <os-arch>] [--release]\n"
-              << "             [--lib] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib]\n"
+              << "             [--lib] [--shared] [--emit-asm] [--freestanding] [--kernel-mode] [-nostdlib]\n"
               << "  f1ux check   <file.f1x>                        Type-check and validate code\n"
               << "  f1ux doc     [module]                          Show stdlib module signatures\n"
               << "  f1ux bench   <file.f1x>                        Compile (-O3, AVX2) and benchmark (100 runs)\n";
@@ -664,6 +728,7 @@ int main(int argc, char** argv) {
         std::string target_override;
         bool release       = false;
         bool build_lib     = false;
+        bool build_shared  = false;
         bool emit_asm      = false;
         bool freestanding  = false;
         bool kernel_mode   = false;
@@ -684,6 +749,8 @@ int main(int argc, char** argv) {
                 release = true;
             } else if (arg == "--lib") {
                 build_lib = true;
+            } else if (arg == "--shared") {
+                build_shared = true;
             } else if (arg == "--emit-asm") {
                 emit_asm = true;
             } else if (arg == "--freestanding") {
@@ -733,13 +800,13 @@ int main(int argc, char** argv) {
         }
 
         fs::path artifact;
-        if (!build_project_internal(cfg, emit_asm, build_lib, link_nostdlib, artifact)) {
+        if (!build_project_internal(cfg, emit_asm, build_lib, link_nostdlib, artifact, build_shared)) {
             return 1;
         }
 
         if (cmd == "run") {
-            if (build_lib || emit_asm) {
-                std::cerr << "Error: cannot run when --lib or --emit-asm is set.\n";
+            if (build_lib || build_shared || emit_asm) {
+                std::cerr << "Error: cannot run when --lib, --shared or --emit-asm is set.\n";
                 return 1;
             }
             if (cfg.target != f1ux::host_default_target()) {
@@ -773,6 +840,7 @@ int main(int argc, char** argv) {
 
         std::string explicit_out;
         bool build_lib     = false;
+        bool build_shared  = false;
         bool emit_asm      = false;
         bool link_nostdlib = false;
 
@@ -791,6 +859,8 @@ int main(int argc, char** argv) {
                 cfg.opt_level = 3;
             } else if (arg == "--lib") {
                 build_lib = true;
+            } else if (arg == "--shared") {
+                build_shared = true;
             } else if (arg == "--emit-asm") {
                 emit_asm = true;
             } else if (arg == "--freestanding") {
@@ -807,7 +877,7 @@ int main(int argc, char** argv) {
         }
 
         fs::path artifact;
-        if (!build_project_internal(cfg, emit_asm, build_lib, link_nostdlib, artifact)) {
+        if (!build_project_internal(cfg, emit_asm, build_lib, link_nostdlib, artifact, build_shared)) {
             return 1;
         }
         if (!explicit_out.empty() && artifact != fs::path(explicit_out)) {

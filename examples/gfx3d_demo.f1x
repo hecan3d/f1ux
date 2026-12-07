@@ -1,0 +1,65 @@
+import gfx
+import gfx3d
+import mem
+
+ui HudPanel(vsync: *bool) {
+    col(padding: 12, gap: 6, w: 220, bg: 0x141822D0) {
+        label("F1ux 3D Engine", size: 16, color: 0xFFFFFFFF)
+        checkbox("VSync", bind: vsync)
+    }
+}
+
+fn main() -> i32:
+    let ar = mem.arena_create(4 * 1024 * 1024)
+    defer ar.destroy()
+
+    let mut vsync: bool = false
+    let mut prev_vsync: bool = vsync
+    gfx.set_vsync(vsync)
+
+    let win = gfx.Window("F1ux 3D Demo", 1024, 640)
+    defer win.close()
+
+    let cam = gfx3d.Camera(
+        pos: vec3(0.0, 3.0, 7.0),
+        target: vec3(0.0, 0.5, 0.0),
+        fov: 60.0
+    )
+
+    let floor = gfx3d.mesh_plane(20.0, 20.0)
+    defer floor.destroy()
+
+    let cube = gfx3d.mesh_cube(1.2)
+    defer cube.destroy()
+
+    let sphere = gfx3d.mesh_sphere(0.8, 24)
+    defer sphere.destroy()
+
+    let mut t: f32 = 0.0
+    while win.is_open():
+        t = t + win.delta_time()
+        win.clear(gfx.rgb(16, 18, 24))
+
+        gfx3d.begin(win, cam)
+        gfx3d.ambient(gfx.Color.White, 0.25)
+        gfx3d.light_dir(vec3(-1.0, -2.0, -1.0), gfx.Color.White, 1.0)
+        gfx3d.light_point(vec3(2.5, 2.0, 2.0), gfx.Color.Cyan, 10.0, 1.5)
+
+        gfx3d.draw_grid(20, 1.0)
+        gfx3d.draw_mesh(floor, pos: vec3(0.0, -0.02, 0.0), color: gfx.rgb(35, 39, 48))
+        gfx3d.draw_mesh(cube, pos: vec3(-1.5, 0.8, 0.0), rot: vec3(t * 0.6, t, 0.0), color: gfx.rgb(245, 158, 11))
+        gfx3d.draw_mesh(sphere, pos: vec3(1.5, 0.9, 0.0), rot: vec3(0.0, -t * 0.8, 0.0), color: gfx.rgb(56, 189, 248))
+        gfx3d.draw_line_3d(vec3(-1.5, 0.8, 0.0), vec3(1.5, 0.9, 0.0), gfx.Color.White)
+        gfx3d.end()
+
+        HudPanel(&vsync)
+        if vsync != prev_vsync:
+            gfx.set_vsync(vsync)
+            prev_vsync = vsync
+
+        let fps_val: i64 = win.fps() as i64
+        win.text("FPS:", 14.0, 92.0, size: 18.0, color: gfx.Color.Cyan)
+        f1ux_draw_number(fps_val, 64.0, 92.0, 18.0, gfx.Color.Cyan)
+        win.present()
+
+    return 0

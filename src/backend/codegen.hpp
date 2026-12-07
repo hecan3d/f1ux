@@ -35,7 +35,8 @@ enum class TypeKind {
     Array,
     Slice,
     List,
-    Enum
+    Enum,
+    FnPtr
 };
 
 struct F1uxType {
@@ -47,6 +48,8 @@ struct F1uxType {
     int64_t                   struct_align = 8;
     std::shared_ptr<F1uxType> elem_type;
     int64_t                   array_len    = 0;
+    std::vector<F1uxType>     fn_params;
+    std::shared_ptr<F1uxType> fn_ret;
 
     static F1uxType make(TypeKind k);
     static F1uxType make_ptr(const F1uxType& inner);
@@ -54,6 +57,7 @@ struct F1uxType {
     static F1uxType make_array(const F1uxType& elem, int64_t len);
     static F1uxType make_slice(const F1uxType& elem);
     static F1uxType make_list(const F1uxType& elem);
+    static F1uxType make_fn(std::vector<F1uxType> params, const F1uxType& ret);
 
     bool    is_float() const;
     bool    is_integer() const;

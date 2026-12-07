@@ -1,0 +1,103 @@
+# Mini 3D Target Shooter Demo (F1ux v1.4)
+# Controls: WASD / Gamepad Left Stick to move, Mouse Click to shoot raycast, ESC to quit
+
+import gfx
+import gfx3d
+import input
+import audio
+import math
+import strings
+import mem
+
+fn main() -> i32:
+    let ar = mem.arena_create(256 * 1024)
+    defer ar.destroy()
+
+    let _audio_ok = audio.init()
+    defer audio.shutdown()
+    audio.set_master_volume(0.8)
+
+    let win = gfx.Window("F1ux v1.4 Mini 3D Shooter", 1280, 720)
+    defer win.close()
+
+    let cube = gfx3d.mesh_cube(1.0)
+    defer cube.destroy()
+    let target_mesh = gfx3d.mesh_sphere(0.75, 16)
+    defer target_mesh.destroy()
+    let floor_mesh = gfx3d.mesh_plane(20.0, 20.0)
+    defer floor_mesh.destroy()
+
+    math.seed(1337)
+    let target_pos = vec3(math.rand_range(-5.0, 5.0), 1.0, math.rand_range(-5.0, -1.0))
+    let player_pos = vec3(0.0, 1.5, 8.0)
+    let score: i64 = 0
+    let shots: i64 = 0
+
+    while win.is_open():
+        if input.key_pressed(256) or input.gamepad_button(0, 1):
+            win.close()
+            break
+
+        let dt = win.delta_time()
+        let speed = 6.0 * dt
+        if input.key_down(87):
+            player_pos = vec3(player_pos.x, player_pos.y, player_pos.z - speed)
+        if input.key_down(83):
+            player_pos = vec3(player_pos.x, player_pos.y, player_pos.z + speed)
+        if input.key_down(65):
+            player_pos = vec3(player_pos.x - speed, player_pos.y, player_pos.z)
+        if input.key_down(68):
+            player_pos = vec3(player_pos.x + speed, player_pos.y, player_pos.z)
+
+        if input.gamepad_connected(0):
+            let ax = input.gamepad_axis(0, 0)
+            let ay = input.gamepad_axis(0, 1)
+            player_pos = vec3(player_pos.x + ax * speed, player_pos.y, player_pos.z - ay * speed)
+
+        let cam = gfx3d.Camera(
+            pos: player_pos,
+            target: vec3(player_pos.x, 1.0, 0.0),
+            fov: 60.0
+        )
+
+        if input.mouse_pressed(0) or input.gamepad_button(0, 0):
+            shots = shots + 1
+            let ray = gfx3d.screen_to_ray(win, cam, input.mouse_pos())
+            let sph = math.Sphere(center: target_pos, radius: 0.85)
+            let hit = math.raycast_sphere(ray, sph)
+            if hit.hit:
+                score = score + 10
+                target_pos = vec3(math.rand_range(-6.0, 6.0), math.rand_range(0.8, 3.0), math.rand_range(-6.0, 0.0))
+
+        # Check player collision with target sphere
+        let player_box = math.AABB(
+            min: vec3(player_pos.x - 0.5, player_pos.y - 0.5, player_pos.z - 0.5),
+            max: vec3(player_pos.x + 0.5, player_pos.y + 0.5, player_pos.z + 0.5)
+        )
+        let tgt_sph = math.Sphere(center: target_pos, radius: 0.75)
+        let touching = math.check_aabb_sphere(player_box, tgt_sph)
+
+        win.clear(gfx.rgb(0.08, 0.10, 0.14))
+        gfx3d.begin(win, cam)
+        gfx3d.ambient(gfx.Color.White, 0.3)
+        gfx3d.light_dir(vec3(-1.0, -2.0, -1.0), gfx.Color.White, 1.0)
+        gfx3d.draw_grid(20, 1.0)
+        gfx3d.draw_mesh(floor_mesh, pos: vec3(0.0, 0.0, 0.0), color: gfx.rgb(0.2, 0.25, 0.3))
+        gfx3d.draw_mesh(cube, pos: vec3(-3.0, 0.5, -2.0), color: gfx.Color.Orange)
+        if touching:
+            gfx3d.draw_mesh(target_mesh, pos: target_pos, color: gfx.Color.Green)
+        else:
+            gfx3d.draw_mesh(target_mesh, pos: target_pos, color: gfx.Color.Cyan)
+        gfx3d.end()
+
+        ar.reset()
+        let s_score = strings.concat("Score: ", strings.from_i64(score, ar), ar)
+        let s_shots = strings.concat("Shots: ", strings.from_i64(shots, ar), ar)
+        let s_fps   = strings.concat("FPS: ", strings.from_i64(win.fps() as i64, ar), ar)
+        win.text(s_score, 20.0, 20.0, 22.0, gfx.Color.White)
+        win.text(s_shots, 20.0, 48.0, 22.0, gfx.Color.Yellow)
+        win.text(s_fps,   20.0, 76.0, 18.0, gfx.Color.Cyan)
+        win.text("WASD move | Click target | ESC quit", 20.0, 680.0, 16.0, gfx.Color.White)
+        win.present()
+
+    return 0

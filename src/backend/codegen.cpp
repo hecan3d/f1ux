@@ -58,6 +58,14 @@ F1uxType F1uxType::make_list(const F1uxType& elem) {
     return t;
 }
 
+F1uxType F1uxType::make_fn(std::vector<F1uxType> params, const F1uxType& ret) {
+    F1uxType t;
+    t.kind      = TypeKind::FnPtr;
+    t.fn_params = std::move(params);
+    t.fn_ret    = std::make_shared<F1uxType>(ret);
+    return t;
+}
+
 bool F1uxType::is_float() const {
     return kind == TypeKind::F32 || kind == TypeKind::F64;
 }
@@ -99,6 +107,7 @@ int64_t F1uxType::size_bytes() const {
         case TypeKind::U64:
         case TypeKind::F64:
         case TypeKind::Ptr:
+        case TypeKind::FnPtr:
         case TypeKind::List:
         case TypeKind::Tensor: return 8;
         case TypeKind::Vec2:   return 8;
@@ -133,6 +142,7 @@ int64_t F1uxType::align_bytes() const {
         case TypeKind::U64:
         case TypeKind::F64:
         case TypeKind::Ptr:
+        case TypeKind::FnPtr:
         case TypeKind::List:
         case TypeKind::Str:
         case TypeKind::Slice:
@@ -180,6 +190,18 @@ std::string F1uxType::to_string() const {
             return "slice[" + (elem_type ? elem_type->to_string() : "i64") + "]";
         case TypeKind::List:
             return "list[" + (elem_type ? elem_type->to_string() : "i64") + "]";
+        case TypeKind::FnPtr: {
+            std::string s = "fn(";
+            for (size_t i = 0; i < fn_params.size(); ++i) {
+                if (i > 0) s += ", ";
+                s += fn_params[i].to_string();
+            }
+            s += ")";
+            if (fn_ret && fn_ret->kind != TypeKind::Void) {
+                s += " -> " + fn_ret->to_string();
+            }
+            return s;
+        }
     }
     return "unknown";
 }
@@ -559,6 +581,190 @@ public:
         , include_dirs_(std::move(include_dirs))
         , visited_files_(visited_files) {}
 
+    void register_gfx3d_structs(ModuleAST& mod) {
+        auto has_struct = [&](const std::string& nm) {
+            for (const auto& s : mod.structs) if (s.name == nm) return true;
+            return false;
+        };
+        auto mk_f32 = [](double v) -> std::unique_ptr<Expr> {
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::FloatLit;
+            e->float_val = v;
+            e->inferred_type = F1uxType::make(TypeKind::F32);
+            return e;
+        };
+        auto mk_vec3 = [&](double x, double y, double z) -> std::unique_ptr<Expr> {
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::VecCtor;
+            e->str_val = "vec3";
+            e->inferred_type = F1uxType::make(TypeKind::Vec3);
+            e->args.push_back(mk_f32(x));
+            e->args.push_back(mk_f32(y));
+            e->args.push_back(mk_f32(z));
+            return e;
+        };
+        auto add_f = [](StructDecl& sd, const std::string& nm, const F1uxType& ty, std::unique_ptr<Expr> def, int64_t off) {
+            StructField f;
+            f.name = nm;
+            f.type = ty;
+            f.default_val = std::move(def);
+            f.offset = off;
+            sd.fields.push_back(std::move(f));
+        };
+        if (!has_struct("Camera")) {
+            StructDecl cam;
+            cam.name = "Camera";
+            cam.align_bytes = 8;
+            cam.size_bytes = 48;
+            add_f(cam, "pos",    F1uxType::make(TypeKind::Vec3), nullptr, 0);
+            add_f(cam, "target", F1uxType::make(TypeKind::Vec3), nullptr, 12);
+            add_f(cam, "up",     F1uxType::make(TypeKind::Vec3), mk_vec3(0.0, 1.0, 0.0), 24);
+            add_f(cam, "fov",    F1uxType::make(TypeKind::F32),  mk_f32(60.0), 36);
+            add_f(cam, "near",   F1uxType::make(TypeKind::F32),  mk_f32(0.1), 40);
+            add_f(cam, "far",    F1uxType::make(TypeKind::F32),  mk_f32(1000.0), 44);
+            mod.structs.push_back(std::move(cam));
+        }
+        if (!has_struct("Mesh")) {
+            StructDecl m;
+            m.name = "Mesh";
+            m.align_bytes = 8;
+            m.size_bytes = 16;
+            add_f(m, "vao",         F1uxType::make(TypeKind::U32), nullptr, 0);
+            add_f(m, "vbo",         F1uxType::make(TypeKind::U32), nullptr, 4);
+            add_f(m, "ebo",         F1uxType::make(TypeKind::U32), nullptr, 8);
+            add_f(m, "index_count", F1uxType::make(TypeKind::I32), nullptr, 12);
+            mod.structs.push_back(std::move(m));
+        }
+        if (!has_struct("Texture")) {
+            StructDecl t;
+            t.name = "Texture";
+            t.align_bytes = 8;
+            t.size_bytes = 12;
+            add_f(t, "id",     F1uxType::make(TypeKind::U32), nullptr, 0);
+            add_f(t, "width",  F1uxType::make(TypeKind::I32), nullptr, 4);
+            add_f(t, "height", F1uxType::make(TypeKind::I32), nullptr, 8);
+            mod.structs.push_back(std::move(t));
+        }
+        if (!has_struct("Shader")) {
+            StructDecl s;
+            s.name = "Shader";
+            s.align_bytes = 8;
+            s.size_bytes = 8;
+            add_f(s, "program_id", F1uxType::make(TypeKind::U32), nullptr, 0);
+            mod.structs.push_back(std::move(s));
+        }
+        if (!has_struct("SkinnedMesh")) {
+            StructDecl sm;
+            sm.name = "SkinnedMesh";
+            sm.align_bytes = 8;
+            sm.size_bytes = 24;
+            add_f(sm, "handle",      F1uxType::make_ptr(F1uxType::make(TypeKind::Void)), nullptr, 0);
+            add_f(sm, "vbo",         F1uxType::make(TypeKind::U32), nullptr, 8);
+            add_f(sm, "ebo",         F1uxType::make(TypeKind::U32), nullptr, 12);
+            add_f(sm, "index_count", F1uxType::make(TypeKind::I32), nullptr, 16);
+            mod.structs.push_back(std::move(sm));
+        }
+    }
+
+    void register_audio_structs(ModuleAST& mod) {
+        auto has_struct = [&](const std::string& nm) {
+            for (const auto& s : mod.structs) if (s.name == nm) return true;
+            return false;
+        };
+        auto add_f = [&](StructDecl& sd, const std::string& fn, F1uxType ft, int64_t off) {
+            StructField f;
+            f.name = fn; f.type = std::move(ft); f.offset = off;
+            sd.fields.push_back(std::move(f));
+        };
+        const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+        if (!has_struct("Sound")) {
+            StructDecl s;
+            s.name = "Sound"; s.align_bytes = 8; s.size_bytes = 8;
+            add_f(s, "handle", ptr_t, 0);
+            mod.structs.push_back(std::move(s));
+        }
+        if (!has_struct("Music")) {
+            StructDecl m;
+            m.name = "Music"; m.align_bytes = 8; m.size_bytes = 8;
+            add_f(m, "handle", ptr_t, 0);
+            mod.structs.push_back(std::move(m));
+        }
+    }
+
+    void register_gfx_structs(ModuleAST& mod) {
+        auto has_struct = [&](const std::string& nm) {
+            for (const auto& s : mod.structs) if (s.name == nm) return true;
+            return false;
+        };
+        auto mk_f32 = [](double v) -> std::unique_ptr<Expr> {
+            auto e = std::make_unique<Expr>();
+            e->kind = Expr::Kind::FloatLit; e->float_val = v;
+            e->inferred_type = F1uxType::make(TypeKind::F32);
+            return e;
+        };
+        auto add_f = [&](StructDecl& sd, const std::string& fn, F1uxType ft, std::unique_ptr<Expr> def, int64_t off) {
+            StructField f;
+            f.name = fn; f.type = std::move(ft); f.default_val = std::move(def); f.offset = off;
+            sd.fields.push_back(std::move(f));
+        };
+        if (!has_struct("Texture2D")) {
+            StructDecl t;
+            t.name = "Texture2D"; t.align_bytes = 8; t.size_bytes = 16;
+            add_f(t, "id",      F1uxType::make(TypeKind::U32), nullptr, 0);
+            add_f(t, "view_id", F1uxType::make(TypeKind::U32), nullptr, 4);
+            add_f(t, "width",   F1uxType::make(TypeKind::I32), nullptr, 8);
+            add_f(t, "height",  F1uxType::make(TypeKind::I32), nullptr, 12);
+            mod.structs.push_back(std::move(t));
+        }
+        if (!has_struct("Camera2D")) {
+            StructDecl c;
+            c.name = "Camera2D"; c.align_bytes = 8; c.size_bytes = 24;
+            add_f(c, "target",   F1uxType::make(TypeKind::Vec2), nullptr, 0);
+            add_f(c, "offset",   F1uxType::make(TypeKind::Vec2), nullptr, 8);
+            add_f(c, "zoom",     F1uxType::make(TypeKind::F32), mk_f32(1.0), 16);
+            add_f(c, "rotation", F1uxType::make(TypeKind::F32), mk_f32(0.0), 20);
+            mod.structs.push_back(std::move(c));
+        }
+    }
+
+    void register_math_structs(ModuleAST& mod) {
+        auto has_struct = [&](const std::string& nm) {
+            for (const auto& s : mod.structs) if (s.name == nm) return true;
+            return false;
+        };
+        auto add_f = [&](StructDecl& sd, const std::string& fn, F1uxType ft, int64_t off) {
+            StructField f;
+            f.name = fn; f.type = std::move(ft); f.offset = off;
+            sd.fields.push_back(std::move(f));
+        };
+        if (!has_struct("AABB")) {
+            StructDecl s; s.name = "AABB"; s.align_bytes = 8; s.size_bytes = 24;
+            add_f(s, "min", F1uxType::make(TypeKind::Vec3), 0);
+            add_f(s, "max", F1uxType::make(TypeKind::Vec3), 12);
+            mod.structs.push_back(std::move(s));
+        }
+        if (!has_struct("Sphere")) {
+            StructDecl s; s.name = "Sphere"; s.align_bytes = 8; s.size_bytes = 16;
+            add_f(s, "center", F1uxType::make(TypeKind::Vec3), 0);
+            add_f(s, "radius", F1uxType::make(TypeKind::F32), 12);
+            mod.structs.push_back(std::move(s));
+        }
+        if (!has_struct("Ray")) {
+            StructDecl s; s.name = "Ray"; s.align_bytes = 8; s.size_bytes = 24;
+            add_f(s, "origin", F1uxType::make(TypeKind::Vec3), 0);
+            add_f(s, "dir",    F1uxType::make(TypeKind::Vec3), 12);
+            mod.structs.push_back(std::move(s));
+        }
+        if (!has_struct("RayHit")) {
+            StructDecl s; s.name = "RayHit"; s.align_bytes = 8; s.size_bytes = 32;
+            add_f(s, "hit",      F1uxType::make(TypeKind::Bool), 0);
+            add_f(s, "distance", F1uxType::make(TypeKind::F32),  4);
+            add_f(s, "point",    F1uxType::make(TypeKind::Vec3), 8);
+            add_f(s, "normal",   F1uxType::make(TypeKind::Vec3), 20);
+            mod.structs.push_back(std::move(s));
+        }
+    }
+
     bool parse_module(ModuleAST& mod, std::string& err) {
         cur_mod_ = &mod;
         while (!at_end()) {
@@ -617,7 +823,18 @@ public:
                 }
             } else if (match(TokKind::KwImport)) {
                 if (check(TokKind::Ident)) {
-                    mod.imported_modules.push_back(advance().text);
+                    const std::string mod_name = advance().text;
+                    mod.imported_modules.push_back(mod_name);
+                    if (mod_name == "gfx3d") {
+                        register_gfx3d_structs(mod);
+                        register_math_structs(mod);
+                    } else if (mod_name == "math") {
+                        register_math_structs(mod);
+                    } else if (mod_name == "gfx") {
+                        register_gfx_structs(mod);
+                    } else if (mod_name == "audio") {
+                        register_audio_structs(mod);
+                    }
                     consume_line_end();
                     continue;
                 }
@@ -740,6 +957,34 @@ private:
             F1uxType inner;
             if (!parse_type(inner, err)) return false;
             out = F1uxType::make_ptr(inner);
+            return true;
+        }
+        if (match(TokKind::KwFn)) {
+            if (!match(TokKind::LParen)) {
+                err = error_at("Expected '(' after 'fn' in function type");
+                return false;
+            }
+            std::vector<F1uxType> params;
+            if (!check(TokKind::RParen)) {
+                do {
+                    if (check(TokKind::Ident) && peek(1).kind == TokKind::Colon) {
+                        advance();
+                        advance();
+                    }
+                    F1uxType pt;
+                    if (!parse_type(pt, err)) return false;
+                    params.push_back(std::move(pt));
+                } while (match(TokKind::Comma));
+            }
+            if (!match(TokKind::RParen)) {
+                err = error_at("Expected ')' after function parameter types");
+                return false;
+            }
+            F1uxType ret = F1uxType::make(TypeKind::Void);
+            if (match(TokKind::Arrow)) {
+                if (!parse_type(ret, err)) return false;
+            }
+            out = F1uxType::make_fn(std::move(params), ret);
             return true;
         }
         if (!check(TokKind::Ident)) {
@@ -2415,12 +2660,20 @@ private:
                         err = error_at("Expected '(' after method name");
                         return nullptr;
                     }
+                    auto skip_ws_in_parens = [&]() {
+                        while (check(TokKind::Newline) || check(TokKind::Indent) || check(TokKind::Dedent)) {
+                            advance();
+                        }
+                    };
                     std::vector<std::unique_ptr<Expr>> args;
                     std::vector<std::string> arg_names;
+                    skip_ws_in_parens();
                     if (!check(TokKind::RParen)) {
                         do {
+                            skip_ws_in_parens();
+                            if (check(TokKind::RParen)) break;
                             std::string aname;
-                            if (check(TokKind::Ident) && peek(1).kind == TokKind::Assign) {
+                            if (check(TokKind::Ident) && (peek(1).kind == TokKind::Assign || peek(1).kind == TokKind::Colon)) {
                                 aname = advance().text;
                                 advance();
                             }
@@ -2428,8 +2681,10 @@ private:
                             if (!arg) return nullptr;
                             args.push_back(std::move(arg));
                             arg_names.push_back(std::move(aname));
+                            skip_ws_in_parens();
                         } while (match(TokKind::Comma));
                     }
+                    skip_ws_in_parens();
                     if (!match(TokKind::RParen)) {
                         err = error_at("Expected ')' after method arguments");
                         return nullptr;
@@ -2616,10 +2871,18 @@ private:
             if (match(TokKind::LParen)) {
                 std::vector<std::unique_ptr<Expr>> args;
                 std::vector<std::string> arg_names;
+                auto skip_ws_in_parens = [&]() {
+                    while (check(TokKind::Newline) || check(TokKind::Indent) || check(TokKind::Dedent)) {
+                        advance();
+                    }
+                };
+                skip_ws_in_parens();
                 if (!check(TokKind::RParen)) {
                     do {
+                        skip_ws_in_parens();
+                        if (check(TokKind::RParen)) break;
                         std::string aname;
-                        if (check(TokKind::Ident) && peek(1).kind == TokKind::Assign) {
+                        if (check(TokKind::Ident) && (peek(1).kind == TokKind::Assign || peek(1).kind == TokKind::Colon)) {
                             aname = advance().text;
                             advance();
                         }
@@ -2627,8 +2890,10 @@ private:
                         if (!arg) return nullptr;
                         args.push_back(std::move(arg));
                         arg_names.push_back(std::move(aname));
+                        skip_ws_in_parens();
                     } while (match(TokKind::Comma));
                 }
+                skip_ws_in_parens();
                 if (!match(TokKind::RParen)) {
                     err = error_at("Expected ')' after arguments");
                     return nullptr;
@@ -3051,6 +3316,9 @@ private:
     bool                                           has_hidden_sret_    = false;
     int64_t                                        hidden_sret_slot_   = 0;
     F1uxType                                       cur_ret_type_       = F1uxType::make(TypeKind::Void);
+    // тип слота назначения для текущей записи агрегата (нужен литералам массивов,
+    // чтобы брать размер элемента из объявленного типа, а не из выведенного i64)
+    const F1uxType*                                slot_dst_type_      = nullptr;
 
     std::string lbl_prefix() const {
         return (abi_ == TargetABI::MacosSysV) ? "L" : ".L";
@@ -3249,6 +3517,7 @@ private:
         add("f1ux_tensor_reshape_view", {tns, i64, i64},  tns);
 
         add("f1ux_gfx_run_loop",       {i32, i32, ptr, ptr, ptr}, vd);
+        add("f1ux_gfx_set_vsync",      {bl},              vd);
         add("f1ux_gfx_quit",           {},                vd);
         add("f1ux_begin_frame",        {v4},              vd);
         add("f1ux_end_frame",          {},                vd);
@@ -3257,6 +3526,12 @@ private:
         add("f1ux_color",              {f32, f32, f32, f32}, v4);
         add("f1ux_draw_rect",          {f32, f32, f32, f32, v4}, vd);
         add("f1ux_draw_rect_rounded",  {f32, f32, f32, f32, f32, v4}, vd);
+        add("f1ux_gfx_load_texture_out",{ptr, ptr},       vd);
+        add("f1ux_gfx_texture_destroy",{ptr},             vd);
+        add("f1ux_gfx_begin_2d",       {ptr},             vd);
+        add("f1ux_gfx_end_2d",         {},                vd);
+        add("f1ux_draw_texture",       {ptr, f32, f32, f32, f32, v4}, vd);
+        add("f1ux_draw_sprite",        {ptr, f32, f32, f32, f32, f32, f32, f32, f32, f32, v4}, vd);
         add("f1ux_draw_circle",        {f32, f32, f32, v4}, vd);
         add("f1ux_draw_line",          {f32, f32, f32, f32, f32, v4}, vd);
         add("f1ux_draw_text",          {ptr, f32, f32, f32, v4}, vd);
@@ -3316,6 +3591,72 @@ private:
         add("gfx_push_id",             {i64},             vd);
         add("gfx_pop_id",              {},                vd);
         add("f1ux_color_hex",          {F1uxType::make(TypeKind::U32)}, v4);
+        add("f1ux_gfx3d_begin",        {ptr, ptr},        vd);
+        add("f1ux_gfx3d_end",          {},                vd);
+        add("f1ux_gfx3d_wireframe",    {bl},              vd);
+        add("f1ux_gfx3d_ambient",      {v4, f32},         vd);
+        add("f1ux_gfx3d_light_dir",    {v3, v4, f32},     vd);
+        add("f1ux_gfx3d_light_point",  {v3, v4, f32, f32}, vd);
+        add("f1ux_gfx3d_shader_load_out",        {ptr, ptr, ptr}, vd);
+        add("f1ux_gfx3d_shader_from_source_out", {ptr, ptr, ptr}, vd);
+        add("f1ux_gfx3d_use_shader_ptr",         {ptr},           vd);
+        add("f1ux_gfx3d_use_shader_default",     {},              vd);
+        add("f1ux_gfx3d_shader_set_i32",         {ptr, ptr, i32}, vd);
+        add("f1ux_gfx3d_shader_set_f32",         {ptr, ptr, f32}, vd);
+        add("f1ux_gfx3d_shader_set_vec2",        {ptr, ptr, v2},  vd);
+        add("f1ux_gfx3d_shader_set_vec3",        {ptr, ptr, v3},  vd);
+        add("f1ux_gfx3d_shader_set_vec4",        {ptr, ptr, v4},  vd);
+        add("f1ux_gfx3d_shader_set_mat4",        {ptr, ptr, ptr}, vd);
+        add("f1ux_gfx3d_shader_set_texture_ptr", {ptr, ptr, i32, ptr}, vd);
+        add("f1ux_gfx3d_shader_destroy",         {ptr},           vd);
+        add("f1ux_gfx3d_mesh_create_out",        {ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr}, vd);
+        add("f1ux_gfx3d_mesh_cube_out",          {f32, ptr},      vd);
+        add("f1ux_gfx3d_mesh_sphere_out",        {f32, i32, ptr}, vd);
+        add("f1ux_gfx3d_mesh_plane_out",         {f32, f32, ptr}, vd);
+        add("f1ux_gfx3d_load_obj_out",           {ptr, ptr, ptr}, vd);
+        add("f1ux_gfx3d_load_fbx_out",           {ptr, ptr, ptr}, vd);
+        add("f1ux_gfx3d_mesh_destroy",           {ptr},           vd);
+        add("f1ux_gfx3d_load_texture_out",       {ptr, ptr},      vd);
+        add("f1ux_gfx3d_texture_destroy",        {ptr},           vd);
+        add("f1ux_gfx3d_draw_mesh_ptr",          {ptr, v3, v3, v3, v4}, vd);
+        add("f1ux_gfx3d_draw_mesh_tex_ptr",      {ptr, ptr, v3, v3, v3, v4}, vd);
+        add("f1ux_gfx3d_draw_mesh_mat_ptr",      {ptr, ptr, v4},  vd);
+        add("f1ux_gfx3d_draw_line_3d",           {v3, v3, v4},    vd);
+        add("f1ux_gfx3d_draw_grid",              {i32, f32},      vd);
+        add("f1ux_gfx3d_screen_to_ray_out",      {ptr, ptr, v2, ptr}, vd);
+        add("f1ux_gfx3d_load_skinned_fbx_out",   {ptr, ptr, ptr}, vd);
+        add("f1ux_gfx3d_skinned_mesh_update",    {ptr, i32, f32}, vd);
+        add("f1ux_gfx3d_skinned_mesh_destroy",   {ptr},           vd);
+        add("f1ux_gfx3d_draw_skinned_mesh_ptr",  {ptr, v3, v3, v3, v4}, vd);
+        add("f1ux_math_check_aabb",              {ptr, ptr},      bl);
+        add("f1ux_math_check_sphere",            {ptr, ptr},      bl);
+        add("f1ux_math_check_aabb_sphere",       {ptr, ptr},      bl);
+        add("f1ux_math_raycast_aabb_out",        {ptr, ptr, ptr}, vd);
+        add("f1ux_math_raycast_sphere_out",      {ptr, ptr, ptr}, vd);
+        add("f1ux_math_seed",                    {i64},           vd);
+        add("f1ux_math_rand_i32",                {i32, i32},      i32);
+        add("f1ux_math_rand_f32",                {},              f32);
+        add("f1ux_math_rand_range",              {f32, f32},      f32);
+        add("f1ux_gamepad_connected",            {i32},           bl);
+        add("f1ux_gamepad_button",               {i32, i32},      bl);
+        add("f1ux_gamepad_axis",                 {i32, i32},      f32);
+        add("f1ux_audio_init",                   {},              bl);
+        add("f1ux_audio_shutdown",               {},              vd);
+        add("f1ux_audio_set_master_volume",      {f32},           vd);
+        add("f1ux_audio_load_sound_out",         {ptr, ptr},      vd);
+        add("f1ux_audio_sound_play",             {ptr},           vd);
+        add("f1ux_audio_sound_stop",             {ptr},           vd);
+        add("f1ux_audio_sound_set_volume",       {ptr, f32},      vd);
+        add("f1ux_audio_sound_set_pitch",        {ptr, f32},      vd);
+        add("f1ux_audio_sound_destroy",          {ptr},           vd);
+        add("f1ux_audio_load_music_out",         {ptr, ptr},      vd);
+        add("f1ux_audio_music_play",             {ptr},           vd);
+        add("f1ux_audio_music_pause",            {ptr},           vd);
+        add("f1ux_audio_music_stop",             {ptr},           vd);
+        add("f1ux_audio_music_set_loop",         {ptr, bl},       vd);
+        add("f1ux_audio_music_set_volume",       {ptr, f32},      vd);
+        add("f1ux_audio_music_is_playing",       {ptr},           bl);
+        add("f1ux_audio_music_destroy",          {ptr},           vd);
         add("f1ux_matmul_new",         {F1uxType::make_tensor({}), F1uxType::make_tensor({})},
                                        F1uxType::make_tensor({}));
         add("pow",                     {f64, f64},        f64);
@@ -3394,6 +3735,9 @@ private:
         add("f1ux_str_split",          {st, st, ptr},     F1uxType::make_slice(st));
         add("f1ux_str_parse_i64",      {st},              i64);
         add("f1ux_str_parse_f32",      {st},              f32);
+        add("f1ux_str_from_i64",       {i64, ptr},        st);
+        add("f1ux_str_from_f32",       {f32, i32, ptr},   st);
+        add("f1ux_strings_concat",     {st, st, ptr},     st);
         add("f1ux_os_args",            {},                F1uxType::make_slice(st));
         add("f1ux_os_env",             {ptr},             st);
         add("f1ux_os_exit",            {i32},             vd);
@@ -3550,15 +3894,36 @@ private:
         if (e.lhs->kind == Expr::Kind::Var) {
                     const std::string& ns = e.lhs->str_val;
                     if (ns == "math") {
+                        auto mk_st = [&](const std::string& nm, int64_t sz) -> F1uxType {
+                            F1uxType t; t.kind = TypeKind::Struct; t.struct_name = nm;
+                            t.struct_size = sz; t.struct_align = 8;
+                            return t;
+                        };
                         if (e.op == "length" || e.op == "length_sq" || e.op == "dot") {
                             e.inferred_type = F1uxType::make(TypeKind::F32);
                         } else if (e.op == "normalize") {
                             e.inferred_type = !e.args.empty() ? e.args[0]->inferred_type : F1uxType::make(TypeKind::Vec3);
                         } else if (e.op == "cross") {
                             e.inferred_type = F1uxType::make(TypeKind::Vec3);
+                        } else if (e.op == "check_aabb" || e.op == "check_sphere" || e.op == "check_aabb_sphere") {
+                            e.inferred_type = F1uxType::make(TypeKind::Bool);
+                        } else if (e.op == "seed") {
+                            e.inferred_type = F1uxType::make(TypeKind::Void);
+                        } else if (e.op == "rand_i32") {
+                            e.inferred_type = F1uxType::make(TypeKind::I32);
+                        } else if (e.op == "rand_f32" || e.op == "rand_range") {
+                            e.inferred_type = F1uxType::make(TypeKind::F32);
+                        } else if (e.op == "AABB") {
+                            e.inferred_type = mk_st("AABB", 24);
+                        } else if (e.op == "Sphere") {
+                            e.inferred_type = mk_st("Sphere", 16);
+                        } else if (e.op == "Ray") {
+                            e.inferred_type = mk_st("Ray", 24);
+                        } else if (e.op == "RayHit" || e.op == "raycast_aabb" || e.op == "raycast_sphere") {
+                            e.inferred_type = mk_st("RayHit", 32);
                         } else if (e.op == "abs" || e.op == "min" || e.op == "max" || e.op == "clamp") {
                             e.inferred_type = !e.args.empty() ? e.args[0]->inferred_type : F1uxType::make(TypeKind::F64);
-                    } else {
+                        } else {
                             e.inferred_type = F1uxType::make(TypeKind::F64);
                         }
                         return e.inferred_type;
@@ -3570,6 +3935,14 @@ private:
                     if (ns == "gfx") {
                         if (e.op == "Window") {
                             e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                        } else if (e.op == "load_texture") {
+                            F1uxType t; t.kind = TypeKind::Struct; t.struct_name = "Texture2D";
+                            t.struct_size = 16; t.struct_align = 8;
+                            e.inferred_type = t;
+                        } else if (e.op == "Camera2D") {
+                            F1uxType t; t.kind = TypeKind::Struct; t.struct_name = "Camera2D";
+                            t.struct_size = 24; t.struct_align = 8;
+                            e.inferred_type = t;
                         } else if (e.op == "rgb" || e.op == "rgba" || e.op == "color") {
                             e.inferred_type = F1uxType::make(TypeKind::Vec4);
                         } else if (e.op == "button" || e.op == "slider_float" || e.op == "slider_int" || e.op == "checkbox") {
@@ -3588,10 +3961,56 @@ private:
                         }
                         return e.inferred_type;
                     }
-                    if (ns == "input") {
+                    if (ns == "gfx3d") {
+                        auto mk_st = [&](const std::string& nm) -> F1uxType {
+                            F1uxType t;
+                            t.kind        = TypeKind::Struct;
+                            t.struct_name = nm;
+                            auto it = struct_decls_.find(nm);
+                            if (it != struct_decls_.end()) {
+                                t.struct_size  = it->second->size_bytes;
+                                t.struct_align = it->second->align_bytes;
+                            } else {
+                                t.struct_size  = 16;
+                                t.struct_align = 8;
+                            }
+                            return t;
+                        };
+                        if (e.op == "Camera") {
+                            e.inferred_type = mk_st("Camera");
+                        } else if (e.op == "shader_load" || e.op == "shader_from_source") {
+                            e.inferred_type = mk_st("Shader");
+                        } else if (e.op == "mesh_create" || e.op == "mesh_cube" || e.op == "mesh_sphere" ||
+                                   e.op == "mesh_plane" || e.op == "load_obj" || e.op == "load_fbx") {
+                            e.inferred_type = mk_st("Mesh");
+                        } else if (e.op == "load_texture") {
+                            e.inferred_type = mk_st("Texture");
+                        } else if (e.op == "load_skinned_fbx") {
+                            e.inferred_type = mk_st("SkinnedMesh");
+                        } else if (e.op == "screen_to_ray") {
+                            e.inferred_type = mk_st("Ray");
+                        } else {
+                            e.inferred_type = F1uxType::make(TypeKind::Void);
+                        }
+                        return e.inferred_type;
+                    }
+                    if (ns == "audio") {
+                        auto mk_st = [&](const std::string& nm) -> F1uxType {
+                            F1uxType t;
+                            t.kind = TypeKind::Struct; t.struct_name = nm;
+                            t.struct_size = 8; t.struct_align = 8;
+                            return t;
+                        };
+                        if (e.op == "init") e.inferred_type = F1uxType::make(TypeKind::Bool);
+                        else if (e.op == "load_sound") e.inferred_type = mk_st("Sound");
+                        else if (e.op == "load_music") e.inferred_type = mk_st("Music");
+                        else e.inferred_type = F1uxType::make(TypeKind::Void);
+                        return e.inferred_type;
+                    }
+            if (ns == "input") {
                         if (e.op == "mouse_pos" || e.op == "mouse_delta") {
                             e.inferred_type = F1uxType::make(TypeKind::Vec2);
-                        } else if (e.op == "mouse_wheel") {
+                        } else if (e.op == "mouse_wheel" || e.op == "gamepad_axis") {
                             e.inferred_type = F1uxType::make(TypeKind::F32);
                     } else {
                             e.inferred_type = F1uxType::make(TypeKind::Bool);
@@ -3652,7 +4071,7 @@ private:
                     }
                     if (ns == "strings") {
                         if (e.op == "contains" || e.op == "starts_with") e.inferred_type = F1uxType::make(TypeKind::Bool);
-                        else if (e.op == "trim") e.inferred_type = F1uxType::make(TypeKind::Str);
+                        else if (e.op == "trim" || e.op == "from_i64" || e.op == "from_f32" || e.op == "concat") e.inferred_type = F1uxType::make(TypeKind::Str);
                         else if (e.op == "split") e.inferred_type = F1uxType::make_slice(F1uxType::make(TypeKind::Str));
                         else if (e.op == "parse_i64") e.inferred_type = F1uxType::make(TypeKind::I64);
                         else if (e.op == "parse_f32") e.inferred_type = F1uxType::make(TypeKind::F32);
@@ -3753,6 +4172,16 @@ private:
                         e.inferred_type = dit->second->return_type;
                         return e.inferred_type;
                     }
+                    auto sit = struct_decls_.find(sname);
+                    if (sit != struct_decls_.end()) {
+                        for (const auto& f : sit->second->fields) {
+                            if (f.name == e.op && f.type.kind == TypeKind::FnPtr) {
+                                for (auto& a : e.args) infer_expr_type(*a);
+                                e.inferred_type = f.type.fn_ret ? *f.type.fn_ret : F1uxType::make(TypeKind::Void);
+                                return e.inferred_type;
+                            }
+                        }
+                    }
                 }
                 if (lhs_t.kind == TypeKind::List) {
                     for (auto& a : e.args) infer_expr_type(*a);
@@ -3771,7 +4200,7 @@ private:
                     e.inferred_type = F1uxType::make_list(e.target_type);
                 } else if (e.op == "used") {
                     e.inferred_type = F1uxType::make(TypeKind::I64);
-                } else if (e.op == "is_open") {
+                } else if (e.op == "is_open" || e.op == "is_playing") {
                     e.inferred_type = F1uxType::make(TypeKind::Bool);
                 } else if (e.op == "width" || e.op == "height" || e.op == "fps") {
                     e.inferred_type = F1uxType::make(TypeKind::I32);
@@ -3820,7 +4249,8 @@ private:
                         e.inferred_type = F1uxType::make(TypeKind::I64);
                     }
                 } else if (fn_sigs_.count(e.str_val) != 0) {
-                    e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                    const auto& sig = fn_sigs_[e.str_val];
+                    e.inferred_type = F1uxType::make_fn(sig.params, sig.ret);
                 } else {
                     e.inferred_type = F1uxType::make(TypeKind::I64);
                 }
@@ -3949,6 +4379,9 @@ private:
                     e.inferred_type = F1uxType::make(TypeKind::Void);
                 } else if (e.str_val == "cstr") {
                     e.inferred_type = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                } else if (locals_.count(e.str_val) != 0 && locals_[e.str_val].type.kind == TypeKind::FnPtr) {
+                    const F1uxType& ft = locals_[e.str_val].type;
+                    e.inferred_type = ft.fn_ret ? *ft.fn_ret : F1uxType::make(TypeKind::Void);
                 } else if (fn_sigs_.count(e.str_val) != 0) {
                     e.inferred_type = fn_sigs_[e.str_val].ret;
                 } else {
@@ -4016,6 +4449,11 @@ private:
             out_code << "\n    .text\n";
         }
         out_code << "    .globl " << sym << "\n";
+        if (fn.is_exported && abi_ == TargetABI::WindowsX64) {
+            out_code << "    .section .drectve,\"yn\"\n";
+            out_code << "    .ascii \" -export:" << sym << "\"\n";
+            out_code << "    .text\n";
+        }
         if (abi_ == TargetABI::LinuxSysV) {
             out_code << "    .type " << sym << ", @function\n";
         }
@@ -4604,6 +5042,13 @@ private:
                         } else if (cur_ret_type_.kind == TypeKind::Vec3 || cur_ret_type_.kind == TypeKind::Vec4) {
                             body_os_ << "    movq xmm0, qword ptr [rbp - " << tmp << "]\n";
                             body_os_ << "    movq xmm1, qword ptr [rbp - " << (tmp - 8) << "]\n";
+                        } else {
+                            // маленький агрегат (1/2/4/8 байт) на Win64 возвращается в rax
+                            const int64_t rsz = cur_ret_type_.size_bytes();
+                            if (rsz == 1)      body_os_ << "    movzx eax, byte ptr [rbp - " << tmp << "]\n";
+                            else if (rsz == 2) body_os_ << "    movzx eax, word ptr [rbp - " << tmp << "]\n";
+                            else if (rsz == 4) body_os_ << "    mov eax, dword ptr [rbp - " << tmp << "]\n";
+                            else               body_os_ << "    mov rax, qword ptr [rbp - " << tmp << "]\n";
                         }
                     } else {
                         if (!emit_expr(*st.expr, 0, err)) return false;
@@ -4700,7 +5145,11 @@ private:
             return true;
         }
         if (dst_type.is_aggregate()) {
-            return emit_expr(e, rbp_off, err);
+            const F1uxType* prev_hint = slot_dst_type_;
+            slot_dst_type_ = &dst_type;
+            const bool ok = emit_expr(e, rbp_off, err);
+            slot_dst_type_ = prev_hint;
+            return ok;
         }
         if (!emit_expr(e, 0, err)) return false;
         emit_convert_scalar(e.inferred_type, dst_type);
@@ -4783,7 +5232,10 @@ private:
                         return true;
                     }
                     if (fn_sigs_.count(e.str_val) != 0) {
-                        body_os_ << "    lea rax, [rip + " << mangle_sym(e.str_val) << "]\n";
+                        auto dit = fn_decls_.find(e.str_val);
+                        const std::string sym = (dit != fn_decls_.end() && dit->second->is_exported)
+                                              ? e.str_val : mangle_sym(e.str_val);
+                        body_os_ << "    lea rax, [rip + " << sym << "]\n";
                         return true;
                     }
                     err = diag_err("E004", e.line, e.col, std::max(1, e.len),
@@ -4923,7 +5375,9 @@ private:
             }
 
             case Expr::Kind::ArrayLit: {
-                const F1uxType arr_t = e.inferred_type;
+                const F1uxType arr_t = (slot_dst_type_ && slot_dst_type_->kind == TypeKind::Array)
+                    ? *slot_dst_type_
+                    : e.inferred_type;
                 const int64_t dst = (agg_dest_off != 0) ? agg_dest_off
                     : alloc_stack(std::max<int64_t>(8, arr_t.size_bytes()), arr_t.align_bytes());
                 const F1uxType elem_t = arr_t.elem_type ? *arr_t.elem_type : F1uxType::make(TypeKind::I64);
@@ -5516,6 +5970,23 @@ private:
                     }
                     return emit_call(call_e, agg_dest_off, err);
                 }
+                auto sit = struct_decls_.find(sname);
+                if (sit != struct_decls_.end()) {
+                    for (const auto& f : sit->second->fields) {
+                        if (f.name == e.op && f.type.kind == TypeKind::FnPtr) {
+                            const int64_t fn_slot = alloc_stack(8, 8);
+                            if (lhs_t.kind == TypeKind::Ptr) {
+                                if (!emit_expr(*e.lhs, 0, err)) return false;
+                            } else {
+                                if (!emit_lvalue_addr(*e.lhs, err)) return false;
+                            }
+                            if (f.offset != 0) body_os_ << "    add rax, " << f.offset << "\n";
+                            body_os_ << "    mov rax, qword ptr [rax]\n";
+                            body_os_ << "    mov qword ptr [rbp - " << fn_slot << "], rax\n";
+                            return emit_indirect_fn_call(f.type, fn_slot, e.args, e.line, e.col, e.len, agg_dest_off, err);
+                        }
+                    }
+                }
             }
         }
 
@@ -5618,6 +6089,77 @@ private:
                     comp(2, 0, 1, 1, 0);
                     return true;
                 }
+                if (e.op == "AABB" || e.op == "Sphere" || e.op == "Ray" || e.op == "RayHit") {
+                    e.str_val = e.op;
+                    return emit_call(e, agg_dest_off, err);
+                }
+                if ((e.op == "check_aabb" || e.op == "check_sphere" || e.op == "check_aabb_sphere") && e.args.size() == 2) {
+                    const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                    const F1uxType bl_t  = F1uxType::make(TypeKind::Bool);
+                    auto store_p = [&](Expr& ex, int64_t pslot) -> bool {
+                        const int64_t sz = std::max<int64_t>(16, ex.inferred_type.size_bytes());
+                        const int64_t tmp = alloc_stack(sz, 8);
+                        if (!emit_store_expr_to_slot(ex, ex.inferred_type, tmp, err)) return false;
+                        body_os_ << "    lea rax, [rbp - " << tmp << "]\n    mov qword ptr [rbp - " << pslot << "], rax\n";
+                        return true;
+                    };
+                    const int64_t sa = alloc_stack(8, 8), sb = alloc_stack(8, 8);
+                    if (!store_p(*e.args[0], sa)) return false;
+                    if (!store_p(*e.args[1], sb)) return false;
+                    const char* fn = (e.op == "check_aabb") ? "f1ux_math_check_aabb"
+                                   : (e.op == "check_sphere") ? "f1ux_math_check_sphere"
+                                   : "f1ux_math_check_aabb_sphere";
+                    emit_abi_call(fn, {{ptr_t, sa}, {ptr_t, sb}}, false, bl_t, 0);
+                    return true;
+                }
+                if ((e.op == "raycast_aabb" || e.op == "raycast_sphere") && e.args.size() == 2) {
+                    const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                    const F1uxType vd_t  = F1uxType::make(TypeKind::Void);
+                    auto store_p = [&](Expr& ex, int64_t pslot) -> bool {
+                        const int64_t sz = std::max<int64_t>(16, ex.inferred_type.size_bytes());
+                        const int64_t tmp = alloc_stack(sz, 8);
+                        if (!emit_store_expr_to_slot(ex, ex.inferred_type, tmp, err)) return false;
+                        body_os_ << "    lea rax, [rbp - " << tmp << "]\n    mov qword ptr [rbp - " << pslot << "], rax\n";
+                        return true;
+                    };
+                    const int64_t sr = alloc_stack(8, 8), sb = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    if (!store_p(*e.args[0], sr)) return false;
+                    if (!store_p(*e.args[1], sb)) return false;
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(32, 8);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n    mov qword ptr [rbp - " << so << "], rax\n";
+                    const char* fn = (e.op == "raycast_aabb") ? "f1ux_math_raycast_aabb_out" : "f1ux_math_raycast_sphere_out";
+                    emit_abi_call(fn, {{ptr_t, sr}, {ptr_t, sb}, {ptr_t, so}}, false, vd_t, 0);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n";
+                    return true;
+                }
+                if (e.op == "seed" && e.args.size() == 1) {
+                    const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+                    const int64_t ss = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], i64_t, ss, err)) return false;
+                    emit_abi_call("f1ux_math_seed", {{i64_t, ss}}, false, F1uxType::make(TypeKind::Void), 0);
+                    return true;
+                }
+                if (e.op == "rand_i32" && e.args.size() == 2) {
+                    const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+                    const int64_t s0 = alloc_stack(8, 8), s1 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], i32_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], i32_t, s1, err)) return false;
+                    emit_abi_call("f1ux_math_rand_i32", {{i32_t, s0}, {i32_t, s1}}, false, i32_t, 0);
+                    return true;
+                }
+                if (e.op == "rand_f32" && e.args.empty()) {
+                    const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                    emit_abi_call("f1ux_math_rand_f32", {}, false, f32_t, 0);
+                    return true;
+                }
+                if (e.op == "rand_range" && e.args.size() == 2) {
+                    const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                    const int64_t s0 = alloc_stack(8, 8), s1 = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], f32_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], f32_t, s1, err)) return false;
+                    emit_abi_call("f1ux_math_rand_range", {{f32_t, s0}, {f32_t, s1}}, false, f32_t, 0);
+                    return true;
+                }
             }
             if (ns == "gfx") {
                 const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
@@ -5629,6 +6171,36 @@ private:
                     e.op == "slider_int" || e.op == "checkbox" || e.op == "progressbar") {
                     e.str_val = "gfx_" + e.op;
                     return emit_call(e, agg_dest_off, err);
+                }
+                if (e.op == "set_vsync" && e.args.size() == 1) {
+                    const int64_t sb = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], F1uxType::make(TypeKind::Bool), sb, err)) return false;
+                    emit_abi_call("f1ux_gfx_set_vsync", {{F1uxType::make(TypeKind::Bool), sb}}, false, F1uxType::make(TypeKind::Void), 0);
+                    return true;
+                }
+                if (e.op == "Camera2D") {
+                    e.str_val = "Camera2D";
+                    return emit_call(e, agg_dest_off, err);
+                }
+                if (e.op == "load_texture" && e.args.size() == 1) {
+                    const int64_t sp = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sp, err)) return false;
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n    mov qword ptr [rbp - " << so << "], rax\n";
+                    emit_abi_call("f1ux_gfx_load_texture_out", {{ptr_t, sp}, {ptr_t, so}}, false, F1uxType::make(TypeKind::Void), 0);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n";
+                    return true;
+                }
+                if (e.op == "begin_2d" && e.args.size() == 1) {
+                    const int64_t tmp = alloc_stack(24, 8), sc = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], e.args[0]->inferred_type, tmp, err)) return false;
+                    body_os_ << "    lea rax, [rbp - " << tmp << "]\n    mov qword ptr [rbp - " << sc << "], rax\n";
+                    emit_abi_call("f1ux_gfx_begin_2d", {{ptr_t, sc}}, false, F1uxType::make(TypeKind::Void), 0);
+                    return true;
+                }
+                if (e.op == "end_2d" && e.args.empty()) {
+                    emit_abi_call("f1ux_gfx_end_2d", {}, false, F1uxType::make(TypeKind::Void), 0);
+                    return true;
                 }
                 if (e.op == "Window" && e.args.size() >= 3) {
                     const int64_t s0 = alloc_stack(8, 8);
@@ -5668,10 +6240,307 @@ private:
                     return true;
                 }
             }
+            if (ns == "gfx3d") {
+                const F1uxType ptr_t = F1uxType::make_ptr(F1uxType::make(TypeKind::Void));
+                const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+                const F1uxType i64_t = F1uxType::make(TypeKind::I64);
+                const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                const F1uxType bl_t  = F1uxType::make(TypeKind::Bool);
+                const F1uxType v3_t  = F1uxType::make(TypeKind::Vec3);
+                const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+                const F1uxType vd_t  = F1uxType::make(TypeKind::Void);
+                auto find_arg = [&](size_t pos, const char* nm) -> Expr* {
+                    for (size_t i = 0; i < e.args.size(); ++i) {
+                        if (i < e.arg_names.size() && e.arg_names[i] == nm) return e.args[i].get();
+                    }
+                    if (pos < e.args.size() && (pos >= e.arg_names.size() || e.arg_names[pos].empty())) {
+                        return e.args[pos].get();
+                    }
+                    return nullptr;
+                };
+                auto store_f32_def = [&](Expr* a, float def, int64_t slot) -> bool {
+                    if (a) return emit_store_expr_to_slot(*a, f32_t, slot, err);
+                    const std::string l = intern_f32(def);
+                    body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n"
+                             << "    mov dword ptr [rbp - " << slot << "], eax\n";
+                    return true;
+                };
+                auto store_v3_def = [&](Expr* a, float x, float y, float z, int64_t slot) -> bool {
+                    if (a) return emit_store_expr_to_slot(*a, v3_t, slot, err);
+                    const std::string lx = intern_f32(x), ly = intern_f32(y), lz = intern_f32(z);
+                    body_os_ << "    mov eax, dword ptr [rip + " << lx << "]\n    mov dword ptr [rbp - " << slot << "], eax\n"
+                             << "    mov eax, dword ptr [rip + " << ly << "]\n    mov dword ptr [rbp - " << (slot - 4) << "], eax\n"
+                             << "    mov eax, dword ptr [rip + " << lz << "]\n    mov dword ptr [rbp - " << (slot - 8) << "], eax\n";
+                    return true;
+                };
+                auto store_v4_white = [&](Expr* a, int64_t slot) -> bool {
+                    if (a) return emit_store_expr_to_slot(*a, v4_t, slot, err);
+                    const std::string l1 = intern_f32(1.0f);
+                    for (int i = 0; i < 4; ++i) {
+                        body_os_ << "    mov eax, dword ptr [rip + " << l1 << "]\n    mov dword ptr [rbp - " << (slot - i * 4) << "], eax\n";
+                    }
+                    return true;
+                };
+                auto store_out_ptr = [&](int64_t dst, int64_t ptr_slot) {
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n    mov qword ptr [rbp - " << ptr_slot << "], rax\n";
+                };
+                auto store_obj_ptr = [&](Expr& obj, const F1uxType& obj_t, int64_t ptr_slot) -> bool {
+                    const int64_t tmp = alloc_stack(std::max<int64_t>(8, obj_t.size_bytes()), 8);
+                    if (!emit_store_expr_to_slot(obj, obj_t, tmp, err)) return false;
+                    body_os_ << "    lea rax, [rbp - " << tmp << "]\n    mov qword ptr [rbp - " << ptr_slot << "], rax\n";
+                    return true;
+                };
+
+                if (e.op == "Camera") {
+                    e.str_val = "Camera";
+                    return emit_call(e, agg_dest_off, err);
+                }
+                if (e.op == "begin" && e.args.size() >= 2) {
+                    const int64_t sw = alloc_stack(8, 8), sc = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sw, err)) return false;
+                    if (!store_obj_ptr(*e.args[1], e.args[1]->inferred_type, sc)) return false;
+                    emit_abi_call("f1ux_gfx3d_begin", {{ptr_t, sw}, {ptr_t, sc}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "end" && e.args.empty()) {
+                    emit_abi_call("f1ux_gfx3d_end", {}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "wireframe" && e.args.size() == 1) {
+                    const int64_t sb = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], bl_t, sb, err)) return false;
+                    emit_abi_call("f1ux_gfx3d_wireframe", {{bl_t, sb}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "use_shader_default" && e.args.empty()) {
+                    emit_abi_call("f1ux_gfx3d_use_shader_default", {}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "use_shader" && e.args.size() == 1) {
+                    const int64_t ss = alloc_stack(8, 8);
+                    if (!store_obj_ptr(*e.args[0], e.args[0]->inferred_type, ss)) return false;
+                    emit_abi_call("f1ux_gfx3d_use_shader_ptr", {{ptr_t, ss}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "ambient" && e.args.size() >= 1) {
+                    const int64_t sc = alloc_stack(16, 4), si = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*find_arg(0, "color"), v4_t, sc, err)) return false;
+                    if (!store_f32_def(find_arg(1, "intensity"), 0.2f, si)) return false;
+                    emit_abi_call("f1ux_gfx3d_ambient", {{v4_t, sc}, {f32_t, si}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "light_dir" && e.args.size() >= 2) {
+                    const int64_t sd = alloc_stack(16, 4), sc = alloc_stack(16, 4), si = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*find_arg(0, "dir"), v3_t, sd, err)) return false;
+                    if (!emit_store_expr_to_slot(*find_arg(1, "color"), v4_t, sc, err)) return false;
+                    if (!store_f32_def(find_arg(2, "intensity"), 1.0f, si)) return false;
+                    emit_abi_call("f1ux_gfx3d_light_dir", {{v3_t, sd}, {v4_t, sc}, {f32_t, si}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "light_point" && e.args.size() >= 2) {
+                    const int64_t sp = alloc_stack(16, 4), sc = alloc_stack(16, 4), sr = alloc_stack(8, 8), si = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*find_arg(0, "pos"), v3_t, sp, err)) return false;
+                    if (!emit_store_expr_to_slot(*find_arg(1, "color"), v4_t, sc, err)) return false;
+                    if (!store_f32_def(find_arg(2, "radius"), 10.0f, sr)) return false;
+                    if (!store_f32_def(find_arg(3, "intensity"), 1.0f, si)) return false;
+                    emit_abi_call("f1ux_gfx3d_light_point", {{v3_t, sp}, {v4_t, sc}, {f32_t, sr}, {f32_t, si}}, false, vd_t, 0);
+                    return true;
+                }
+                if ((e.op == "shader_load" || e.op == "shader_from_source") && e.args.size() == 2) {
+                    const int64_t s0 = alloc_stack(8, 8), s1 = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], ptr_t, s1, err)) return false;
+                    store_out_ptr(dst, so);
+                    const std::string cname = (e.op == "shader_load") ? "f1ux_gfx3d_shader_load_out" : "f1ux_gfx3d_shader_from_source_out";
+                    emit_abi_call(cname, {{ptr_t, s0}, {ptr_t, s1}, {ptr_t, so}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "mesh_cube") {
+                    const int64_t ss = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    if (!store_f32_def(find_arg(0, "size"), 1.0f, ss)) return false;
+                    store_out_ptr(dst, so);
+                    emit_abi_call("f1ux_gfx3d_mesh_cube_out", {{f32_t, ss}, {ptr_t, so}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "mesh_sphere") {
+                    const int64_t sr = alloc_stack(8, 8), sn = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    if (!store_f32_def(find_arg(0, "radius"), 1.0f, sr)) return false;
+                    if (Expr* a_r = find_arg(1, "rings")) {
+                        if (!emit_store_expr_to_slot(*a_r, i32_t, sn, err)) return false;
+                    } else {
+                        body_os_ << "    mov dword ptr [rbp - " << sn << "], 24\n";
+                    }
+                    store_out_ptr(dst, so);
+                    emit_abi_call("f1ux_gfx3d_mesh_sphere_out", {{f32_t, sr}, {i32_t, sn}, {ptr_t, so}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "mesh_plane") {
+                    const int64_t sw = alloc_stack(8, 8), sd = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    if (!store_f32_def(find_arg(0, "width"), 10.0f, sw)) return false;
+                    if (!store_f32_def(find_arg(1, "depth"), 10.0f, sd)) return false;
+                    store_out_ptr(dst, so);
+                    emit_abi_call("f1ux_gfx3d_mesh_plane_out", {{f32_t, sw}, {f32_t, sd}, {ptr_t, so}}, false, vd_t, 0);
+                    return true;
+                }
+                if ((e.op == "load_obj" || e.op == "load_fbx" || e.op == "load_skinned_fbx") && e.args.size() >= 1) {
+                    const int64_t sp = alloc_stack(8, 8), sa = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(24, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sp, err)) return false;
+                    if (e.args.size() >= 2) {
+                        if (!emit_store_expr_to_slot(*e.args[1], ptr_t, sa, err)) return false;
+                    } else {
+                        body_os_ << "    mov qword ptr [rbp - " << sa << "], 0\n";
+                    }
+                    store_out_ptr(dst, so);
+                    const std::string cname = (e.op == "load_obj") ? "f1ux_gfx3d_load_obj_out"
+                                            : (e.op == "load_fbx") ? "f1ux_gfx3d_load_fbx_out"
+                                            : "f1ux_gfx3d_load_skinned_fbx_out";
+                    emit_abi_call(cname, {{ptr_t, sp}, {ptr_t, sa}, {ptr_t, so}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "mesh_create" && e.args.size() == 4) {
+                    const F1uxType sl_t = F1uxType::make_slice(F1uxType::make(TypeKind::Void));
+                    const int64_t s0 = alloc_stack(16, 8), s1 = alloc_stack(16, 8), s2 = alloc_stack(16, 8), s3 = alloc_stack(16, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], sl_t, s0, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], sl_t, s1, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], sl_t, s2, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[3], sl_t, s3, err)) return false;
+                    const int64_t so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    store_out_ptr(dst, so);
+                    emit_abi_call("f1ux_gfx3d_mesh_create_out",
+                                  {{ptr_t, s0}, {i64_t, s0 - 8}, {ptr_t, s1}, {i64_t, s1 - 8},
+                                   {ptr_t, s2}, {i64_t, s2 - 8}, {ptr_t, s3}, {i64_t, s3 - 8}, {ptr_t, so}},
+                                  false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "load_texture" && e.args.size() == 1) {
+                    const int64_t sp = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(16, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sp, err)) return false;
+                    store_out_ptr(dst, so);
+                    emit_abi_call("f1ux_gfx3d_load_texture_out", {{ptr_t, sp}, {ptr_t, so}}, false, vd_t, 0);
+                    return true;
+                }
+                if ((e.op == "draw_mesh" || e.op == "draw_skinned_mesh") && e.args.size() >= 1) {
+                    const int64_t sm = alloc_stack(8, 8), sp = alloc_stack(16, 4), sr = alloc_stack(16, 4), ss = alloc_stack(16, 4), sc = alloc_stack(16, 4);
+                    if (!store_obj_ptr(*e.args[0], e.args[0]->inferred_type, sm)) return false;
+                    if (!store_v3_def(find_arg(1, "pos"),   0, 0, 0, sp)) return false;
+                    if (!store_v3_def(find_arg(2, "rot"),   0, 0, 0, sr)) return false;
+                    if (!store_v3_def(find_arg(3, "scale"), 1, 1, 1, ss)) return false;
+                    if (!store_v4_white(find_arg(4, "color"), sc)) return false;
+                    const char* cname = (e.op == "draw_skinned_mesh") ? "f1ux_gfx3d_draw_skinned_mesh_ptr" : "f1ux_gfx3d_draw_mesh_ptr";
+                    emit_abi_call(cname, {{ptr_t, sm}, {v3_t, sp}, {v3_t, sr}, {v3_t, ss}, {v4_t, sc}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "draw_mesh_tex" && e.args.size() >= 2) {
+                    const int64_t sm = alloc_stack(8, 8), st = alloc_stack(8, 8), sp = alloc_stack(16, 4), sr = alloc_stack(16, 4), ss = alloc_stack(16, 4), sc = alloc_stack(16, 4);
+                    if (!store_obj_ptr(*e.args[0], e.args[0]->inferred_type, sm)) return false;
+                    if (!store_obj_ptr(*e.args[1], e.args[1]->inferred_type, st)) return false;
+                    if (!store_v3_def(find_arg(2, "pos"),   0, 0, 0, sp)) return false;
+                    if (!store_v3_def(find_arg(3, "rot"),   0, 0, 0, sr)) return false;
+                    if (!store_v3_def(find_arg(4, "scale"), 1, 1, 1, ss)) return false;
+                    if (!store_v4_white(find_arg(5, "tint"), sc)) return false;
+                    emit_abi_call("f1ux_gfx3d_draw_mesh_tex_ptr", {{ptr_t, sm}, {ptr_t, st}, {v3_t, sp}, {v3_t, sr}, {v3_t, ss}, {v4_t, sc}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "draw_mesh_mat" && e.args.size() >= 2) {
+                    const int64_t sm = alloc_stack(8, 8), sf = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+                    if (!store_obj_ptr(*e.args[0], e.args[0]->inferred_type, sm)) return false;
+                    if (!store_obj_ptr(*e.args[1], F1uxType::make(TypeKind::Mat4), sf)) return false;
+                    if (!store_v4_white(find_arg(2, "color"), sc)) return false;
+                    emit_abi_call("f1ux_gfx3d_draw_mesh_mat_ptr", {{ptr_t, sm}, {ptr_t, sf}, {v4_t, sc}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "draw_line_3d" && e.args.size() >= 2) {
+                    const int64_t s1 = alloc_stack(16, 4), s2 = alloc_stack(16, 4), sc = alloc_stack(16, 4);
+                    if (!emit_store_expr_to_slot(*find_arg(0, "p1"), v3_t, s1, err)) return false;
+                    if (!emit_store_expr_to_slot(*find_arg(1, "p2"), v3_t, s2, err)) return false;
+                    if (!store_v4_white(find_arg(2, "color"), sc)) return false;
+                    emit_abi_call("f1ux_gfx3d_draw_line_3d", {{v3_t, s1}, {v3_t, s2}, {v4_t, sc}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "draw_grid") {
+                    const int64_t sn = alloc_stack(8, 8), ss = alloc_stack(8, 8);
+                    if (Expr* a_n = find_arg(0, "slices")) {
+                        if (!emit_store_expr_to_slot(*a_n, i32_t, sn, err)) return false;
+                    } else {
+                        body_os_ << "    mov dword ptr [rbp - " << sn << "], 10\n";
+                    }
+                    if (!store_f32_def(find_arg(1, "spacing"), 1.0f, ss)) return false;
+                    emit_abi_call("f1ux_gfx3d_draw_grid", {{i32_t, sn}, {f32_t, ss}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "screen_to_ray" && e.args.size() == 3) {
+                    const F1uxType v2_t = F1uxType::make(TypeKind::Vec2);
+                    const int64_t sw = alloc_stack(8, 8), sc = alloc_stack(8, 8),
+                                  sp = alloc_stack(8, 4), so = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sw, err)) return false;
+                    if (!store_obj_ptr(*e.args[1], e.args[1]->inferred_type, sc)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], v2_t, sp, err)) return false;
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(24, 8);
+                    store_out_ptr(dst, so);
+                    emit_abi_call("f1ux_gfx3d_screen_to_ray_out", {{ptr_t, sw}, {ptr_t, sc}, {v2_t, sp}, {ptr_t, so}}, false, vd_t, 0);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n";
+                    return true;
+                }
+            }
+            if (ns == "audio") {
+                const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                const F1uxType bl_t  = F1uxType::make(TypeKind::Bool);
+                const F1uxType vd_t  = F1uxType::make(TypeKind::Void);
+                if (e.op == "init" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_init", {}, false, bl_t, 0);
+                    return true;
+                }
+                if (e.op == "shutdown" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_shutdown", {}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "set_master_volume" && e.args.size() == 1) {
+                    const int64_t sv = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], f32_t, sv, err)) return false;
+                    emit_abi_call("f1ux_audio_set_master_volume", {{f32_t, sv}}, false, vd_t, 0);
+                    return true;
+                }
+                if ((e.op == "load_sound" || e.op == "load_music") && e.args.size() == 1) {
+                    const int64_t sp = alloc_stack(8, 8), so = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sp, err)) return false;
+                    const int64_t dst = (agg_dest_off != 0) ? agg_dest_off : alloc_stack(8, 8);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n    mov qword ptr [rbp - " << so << "], rax\n";
+                    const char* fn = (e.op == "load_sound") ? "f1ux_audio_load_sound_out" : "f1ux_audio_load_music_out";
+                    emit_abi_call(fn, {{ptr_t, sp}, {ptr_t, so}}, false, vd_t, 0);
+                    body_os_ << "    lea rax, [rbp - " << dst << "]\n";
+                    return true;
+                }
+            }
             if (ns == "input") {
                 const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+                const F1uxType f32_t = F1uxType::make(TypeKind::F32);
                 const F1uxType bl_t  = F1uxType::make(TypeKind::Bool);
                 const F1uxType v2_t  = F1uxType::make(TypeKind::Vec2);
+                if (e.op == "gamepad_connected" && e.args.size() <= 1) {
+                    const int64_t sp = alloc_stack(8, 8);
+                    if (!e.args.empty()) {
+                        if (!emit_store_expr_to_slot(*e.args[0], i32_t, sp, err)) return false;
+                    } else {
+                        body_os_ << "    mov dword ptr [rbp - " << sp << "], 0\n";
+                    }
+                    emit_abi_call("f1ux_gamepad_connected", {{i32_t, sp}}, false, bl_t, 0);
+                    return true;
+                }
+                if ((e.op == "gamepad_button" || e.op == "gamepad_axis") && e.args.size() == 2) {
+                    const int64_t sp = alloc_stack(8, 8), sb = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], i32_t, sp, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], i32_t, sb, err)) return false;
+                    const char* cname = (e.op == "gamepad_button") ? "f1ux_gamepad_button" : "f1ux_gamepad_axis";
+                    emit_abi_call(cname, {{i32_t, sp}, {i32_t, sb}}, false, (e.op == "gamepad_button") ? bl_t : f32_t, 0);
+                    return true;
+                }
                 if ((e.op == "key_down" || e.op == "key_pressed" || e.op == "mouse_down" || e.op == "mouse_pressed") &&
                     e.args.size() == 1) {
                     const int64_t s = alloc_stack(8, 8);
@@ -5817,7 +6686,7 @@ private:
                 return true;
             }
             if (ns == "strings") {
-                e.str_val = "f1ux_str_" + e.op;
+                e.str_val = (e.op == "concat") ? "f1ux_strings_concat" : ("f1ux_str_" + e.op);
                 return emit_call(e, agg_dest_off, err);
             }
             if (ns == "os") {
@@ -6220,6 +7089,166 @@ private:
                           {{ptr_t, sa}, {i64_t, ssz}, {i64_t, sal}}, false, ptr_t, 0);
             return true;
         }
+        const F1uxType& lhs_t = e.lhs->inferred_type;
+        if (lhs_t.kind == TypeKind::Struct &&
+            (lhs_t.struct_name == "Sound" || lhs_t.struct_name == "Music")) {
+            const F1uxType vd_t  = F1uxType::make(TypeKind::Void);
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType bl_t  = F1uxType::make(TypeKind::Bool);
+            const int64_t self_ptr_slot = alloc_stack(8, 8);
+            if (!emit_lvalue_addr(*e.lhs, err)) return false;
+            body_os_ << "    mov qword ptr [rbp - " << self_ptr_slot << "], rax\n";
+            if (lhs_t.struct_name == "Sound") {
+                if (e.op == "play" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_sound_play", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "stop" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_sound_stop", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "set_volume" && e.args.size() == 1) {
+                    const int64_t sv = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], f32_t, sv, err)) return false;
+                    emit_abi_call("f1ux_audio_sound_set_volume", {{ptr_t, self_ptr_slot}, {f32_t, sv}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "set_pitch" && e.args.size() == 1) {
+                    const int64_t sp = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], f32_t, sp, err)) return false;
+                    emit_abi_call("f1ux_audio_sound_set_pitch", {{ptr_t, self_ptr_slot}, {f32_t, sp}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "destroy" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_sound_destroy", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+            } else {
+                if (e.op == "play" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_music_play", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "pause" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_music_pause", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "stop" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_music_stop", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "set_loop" && e.args.size() == 1) {
+                    const int64_t sb = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], bl_t, sb, err)) return false;
+                    emit_abi_call("f1ux_audio_music_set_loop", {{ptr_t, self_ptr_slot}, {bl_t, sb}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "set_volume" && e.args.size() == 1) {
+                    const int64_t sv = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], f32_t, sv, err)) return false;
+                    emit_abi_call("f1ux_audio_music_set_volume", {{ptr_t, self_ptr_slot}, {f32_t, sv}}, false, vd_t, 0);
+                    return true;
+                }
+                if (e.op == "is_playing" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_music_is_playing", {{ptr_t, self_ptr_slot}}, false, bl_t, 0);
+                    return true;
+                }
+                if (e.op == "destroy" && e.args.empty()) {
+                    emit_abi_call("f1ux_audio_music_destroy", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                    return true;
+                }
+            }
+        }
+        if (lhs_t.kind == TypeKind::Struct && lhs_t.struct_name == "SkinnedMesh") {
+            const F1uxType vd_t  = F1uxType::make(TypeKind::Void);
+            const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const int64_t self_ptr_slot = alloc_stack(8, 8);
+            if (!emit_lvalue_addr(*e.lhs, err)) return false;
+            body_os_ << "    mov qword ptr [rbp - " << self_ptr_slot << "], rax\n";
+            if (e.op == "update" && e.args.size() == 2) {
+                const int64_t sa = alloc_stack(8, 8), st = alloc_stack(8, 8);
+                if (!emit_store_expr_to_slot(*e.args[0], i32_t, sa, err)) return false;
+                if (!emit_store_expr_to_slot(*e.args[1], f32_t, st, err)) return false;
+                emit_abi_call("f1ux_gfx3d_skinned_mesh_update", {{ptr_t, self_ptr_slot}, {i32_t, sa}, {f32_t, st}}, false, vd_t, 0);
+                return true;
+            }
+            if (e.op == "destroy" && e.args.empty()) {
+                emit_abi_call("f1ux_gfx3d_skinned_mesh_destroy", {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                return true;
+            }
+        }
+        if (lhs_t.kind == TypeKind::Struct && lhs_t.struct_name == "Texture2D") {
+            if (e.op == "destroy" && e.args.empty()) {
+                const int64_t self_ptr_slot = alloc_stack(8, 8);
+                if (!emit_lvalue_addr(*e.lhs, err)) return false;
+                body_os_ << "    mov qword ptr [rbp - " << self_ptr_slot << "], rax\n";
+                emit_abi_call("f1ux_gfx_texture_destroy", {{ptr_t, self_ptr_slot}}, false, F1uxType::make(TypeKind::Void), 0);
+                return true;
+            }
+        }
+        if (lhs_t.kind == TypeKind::Struct &&
+            (lhs_t.struct_name == "Mesh" || lhs_t.struct_name == "Texture" || lhs_t.struct_name == "Shader")) {
+            const F1uxType vd_t  = F1uxType::make(TypeKind::Void);
+            const F1uxType i32_t = F1uxType::make(TypeKind::I32);
+            const int64_t self_ptr_slot = alloc_stack(8, 8);
+            if (!emit_lvalue_addr(*e.lhs, err)) return false;
+            body_os_ << "    mov qword ptr [rbp - " << self_ptr_slot << "], rax\n";
+
+            if (e.op == "destroy" && e.args.empty()) {
+                const std::string cname = (lhs_t.struct_name == "Mesh") ? "f1ux_gfx3d_mesh_destroy"
+                                        : (lhs_t.struct_name == "Texture") ? "f1ux_gfx3d_texture_destroy"
+                                        : "f1ux_gfx3d_shader_destroy";
+                emit_abi_call(cname, {{ptr_t, self_ptr_slot}}, false, vd_t, 0);
+                return true;
+            }
+            if (lhs_t.struct_name == "Shader") {
+                if ((e.op == "set_i32" || e.op == "set_f32" || e.op == "set_vec2" ||
+                     e.op == "set_vec3" || e.op == "set_vec4" || e.op == "set_mat4") && e.args.size() == 2) {
+                    const int64_t sn = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sn, err)) return false;
+                    if (e.op == "set_i32") {
+                        const int64_t sv = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[1], i32_t, sv, err)) return false;
+                        emit_abi_call("f1ux_gfx3d_shader_set_i32", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {i32_t, sv}}, false, vd_t, 0);
+                    } else if (e.op == "set_f32") {
+                        const int64_t sv = alloc_stack(8, 8);
+                        const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+                        if (!emit_store_expr_to_slot(*e.args[1], f32_t, sv, err)) return false;
+                        emit_abi_call("f1ux_gfx3d_shader_set_f32", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {f32_t, sv}}, false, vd_t, 0);
+                    } else if (e.op == "set_vec2") {
+                        const int64_t sv = alloc_stack(8, 4);
+                        const F1uxType v2_t = F1uxType::make(TypeKind::Vec2);
+                        if (!emit_store_expr_to_slot(*e.args[1], v2_t, sv, err)) return false;
+                        emit_abi_call("f1ux_gfx3d_shader_set_vec2", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {v2_t, sv}}, false, vd_t, 0);
+                    } else if (e.op == "set_vec3") {
+                        const int64_t sv = alloc_stack(16, 4);
+                        const F1uxType v3_t = F1uxType::make(TypeKind::Vec3);
+                        if (!emit_store_expr_to_slot(*e.args[1], v3_t, sv, err)) return false;
+                        emit_abi_call("f1ux_gfx3d_shader_set_vec3", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {v3_t, sv}}, false, vd_t, 0);
+                    } else if (e.op == "set_vec4") {
+                        const int64_t sv = alloc_stack(16, 4);
+                        const F1uxType v4_t = F1uxType::make(TypeKind::Vec4);
+                        if (!emit_store_expr_to_slot(*e.args[1], v4_t, sv, err)) return false;
+                        emit_abi_call("f1ux_gfx3d_shader_set_vec4", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {v4_t, sv}}, false, vd_t, 0);
+                    } else if (e.op == "set_mat4") {
+                        const int64_t sm = alloc_stack(64, 4), sp = alloc_stack(8, 8);
+                        if (!emit_store_expr_to_slot(*e.args[1], F1uxType::make(TypeKind::Mat4), sm, err)) return false;
+                        body_os_ << "    lea rax, [rbp - " << sm << "]\n    mov qword ptr [rbp - " << sp << "], rax\n";
+                        emit_abi_call("f1ux_gfx3d_shader_set_mat4", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {ptr_t, sp}}, false, vd_t, 0);
+                    }
+                    return true;
+                }
+                if (e.op == "set_texture" && e.args.size() == 3) {
+                    const int64_t sn = alloc_stack(8, 8), ss = alloc_stack(8, 8), st = alloc_stack(16, 8), sp = alloc_stack(8, 8);
+                    if (!emit_store_expr_to_slot(*e.args[0], ptr_t, sn, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[1], i32_t, ss, err)) return false;
+                    if (!emit_store_expr_to_slot(*e.args[2], e.args[2]->inferred_type, st, err)) return false;
+                    body_os_ << "    lea rax, [rbp - " << st << "]\n    mov qword ptr [rbp - " << sp << "], rax\n";
+                    emit_abi_call("f1ux_gfx3d_shader_set_texture_ptr", {{ptr_t, self_ptr_slot}, {ptr_t, sn}, {i32_t, ss}, {ptr_t, sp}}, false, vd_t, 0);
+                    return true;
+                }
+            }
+        }
         if ((e.op == "reset" || e.op == "destroy" || e.op == "used") && e.args.empty()) {
             const int64_t sa = alloc_stack(8, 8);
             if (!emit_store_expr_to_slot(*e.lhs, ptr_t, sa, err)) return false;
@@ -6278,6 +7307,61 @@ private:
             if (a_col) { if (!emit_store_expr_to_slot(*a_col, v4_t, sc, err)) return false; }
             else       { const std::string l = intern_f32(1.0f); for (int i = 0; i < 4; ++i) body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << (sc - i * 4) << "], eax\n"; }
             emit_abi_call("f1ux_draw_text", {{ptr_t, st}, {f32_t, sx}, {f32_t, sy}, {f32_t, ss}, {v4_t, sc}},
+                          false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        if (e.op == "draw_texture" && e.args.size() >= 5) {
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+            Expr* a_tex = find_arg(0, "tex");
+            Expr* a_x = find_arg(1, "x"); Expr* a_y = find_arg(2, "y");
+            Expr* a_w = find_arg(3, "w"); Expr* a_h = find_arg(4, "h");
+            Expr* a_t = find_arg(5, "tint");
+            const int64_t tmp = alloc_stack(16, 8), stex = alloc_stack(8, 8),
+                          sx = alloc_stack(8, 8), sy = alloc_stack(8, 8),
+                          sw = alloc_stack(8, 8), sh = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*a_tex, a_tex->inferred_type, tmp, err)) return false;
+            body_os_ << "    lea rax, [rbp - " << tmp << "]\n    mov qword ptr [rbp - " << stex << "], rax\n";
+            if (!emit_store_expr_to_slot(*a_x, f32_t, sx, err)) return false;
+            if (!emit_store_expr_to_slot(*a_y, f32_t, sy, err)) return false;
+            if (!emit_store_expr_to_slot(*a_w, f32_t, sw, err)) return false;
+            if (!emit_store_expr_to_slot(*a_h, f32_t, sh, err)) return false;
+            if (a_t) { if (!emit_store_expr_to_slot(*a_t, v4_t, sc, err)) return false; }
+            else     { const std::string l = intern_f32(1.0f); for (int i = 0; i < 4; ++i) body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << (sc - i * 4) << "], eax\n"; }
+            emit_abi_call("f1ux_draw_texture", {{ptr_t, stex}, {f32_t, sx}, {f32_t, sy}, {f32_t, sw}, {f32_t, sh}, {v4_t, sc}},
+                          false, F1uxType::make(TypeKind::Void), 0);
+            return true;
+        }
+        if (e.op == "draw_sprite" && e.args.size() >= 9) {
+            const F1uxType f32_t = F1uxType::make(TypeKind::F32);
+            const F1uxType v4_t  = F1uxType::make(TypeKind::Vec4);
+            Expr* a_tex = find_arg(0, "tex");
+            Expr* a_sx = find_arg(1, "src_x"); Expr* a_sy = find_arg(2, "src_y");
+            Expr* a_sw = find_arg(3, "src_w"); Expr* a_sh = find_arg(4, "src_h");
+            Expr* a_dx = find_arg(5, "dst_x"); Expr* a_dy = find_arg(6, "dst_y");
+            Expr* a_dw = find_arg(7, "dst_w"); Expr* a_dh = find_arg(8, "dst_h");
+            Expr* a_rot = find_arg(9, "rot");
+            Expr* a_t = find_arg(10, "tint");
+            const int64_t tmp = alloc_stack(16, 8), stex = alloc_stack(8, 8),
+                          ssx = alloc_stack(8, 8), ssy = alloc_stack(8, 8), ssw = alloc_stack(8, 8), ssh = alloc_stack(8, 8),
+                          sdx = alloc_stack(8, 8), sdy = alloc_stack(8, 8), sdw = alloc_stack(8, 8), sdh = alloc_stack(8, 8),
+                          srot = alloc_stack(8, 8), sc = alloc_stack(16, 4);
+            if (!emit_store_expr_to_slot(*a_tex, a_tex->inferred_type, tmp, err)) return false;
+            body_os_ << "    lea rax, [rbp - " << tmp << "]\n    mov qword ptr [rbp - " << stex << "], rax\n";
+            if (!emit_store_expr_to_slot(*a_sx, f32_t, ssx, err)) return false;
+            if (!emit_store_expr_to_slot(*a_sy, f32_t, ssy, err)) return false;
+            if (!emit_store_expr_to_slot(*a_sw, f32_t, ssw, err)) return false;
+            if (!emit_store_expr_to_slot(*a_sh, f32_t, ssh, err)) return false;
+            if (!emit_store_expr_to_slot(*a_dx, f32_t, sdx, err)) return false;
+            if (!emit_store_expr_to_slot(*a_dy, f32_t, sdy, err)) return false;
+            if (!emit_store_expr_to_slot(*a_dw, f32_t, sdw, err)) return false;
+            if (!emit_store_expr_to_slot(*a_dh, f32_t, sdh, err)) return false;
+            if (a_rot) { if (!emit_store_expr_to_slot(*a_rot, f32_t, srot, err)) return false; }
+            else       { body_os_ << "    mov dword ptr [rbp - " << srot << "], 0\n"; }
+            if (a_t)   { if (!emit_store_expr_to_slot(*a_t, v4_t, sc, err)) return false; }
+            else       { const std::string l = intern_f32(1.0f); for (int i = 0; i < 4; ++i) body_os_ << "    mov eax, dword ptr [rip + " << l << "]\n    mov dword ptr [rbp - " << (sc - i * 4) << "], eax\n"; }
+            emit_abi_call("f1ux_draw_sprite", {{ptr_t, stex}, {f32_t, ssx}, {f32_t, ssy}, {f32_t, ssw}, {f32_t, ssh},
+                                               {f32_t, sdx}, {f32_t, sdy}, {f32_t, sdw}, {f32_t, sdh}, {f32_t, srot}, {v4_t, sc}},
                           false, F1uxType::make(TypeKind::Void), 0);
             return true;
         }
@@ -6340,13 +7424,48 @@ private:
             const std::string& ns = e.lhs->str_val;
             if (ns == "io" || ns == "mem" || ns == "json" || ns == "net" ||
                 ns == "archive" || ns == "ml" || ns == "strings" || ns == "os" ||
-                ns == "input" || ns == "gfx" || ns == "thread") {
+                ns == "input" || ns == "gfx" || ns == "gfx3d" || ns == "audio" || ns == "thread") {
                 err += "\nHint: run 'f1ux doc " + ns + "' to see available functions.";
             }
         } else if (e.lhs->inferred_type.kind == TypeKind::List) {
             err += "\nHint: list[T] supports .push(val), .pop(), .len(), .clear(), and .len.";
         }
         return false;
+    }
+
+    bool emit_indirect_fn_call(const F1uxType& fn_type,
+                               int64_t fn_slot,
+                               const std::vector<std::unique_ptr<Expr>>& args,
+                               int line, int col, int len,
+                               int64_t agg_dest_off,
+                               std::string& err) {
+        if (fn_type.kind != TypeKind::FnPtr) {
+            err = diag_err("E004", line, col, std::max(1, len), "Expression is not callable");
+            return false;
+        }
+        if (args.size() != fn_type.fn_params.size()) {
+            err = diag_err("E004", line, col, std::max(1, len),
+                           "Indirect call expects " + std::to_string(fn_type.fn_params.size()) +
+                           " arguments, got " + std::to_string(args.size()));
+            return false;
+        }
+        std::vector<std::pair<F1uxType, int64_t>> arg_slots;
+        arg_slots.reserve(args.size());
+        for (size_t i = 0; i < args.size(); ++i) {
+            const F1uxType& pt = fn_type.fn_params[i];
+            const int64_t sz   = std::max<int64_t>(8, pt.size_bytes());
+            const int64_t al   = std::max<int64_t>(8, pt.align_bytes());
+            const int64_t slot = alloc_stack(sz, al);
+            if (!emit_store_expr_to_slot(*args[i], pt, slot, err)) return false;
+            arg_slots.push_back({pt, slot});
+        }
+        const F1uxType ret_t = fn_type.fn_ret ? *fn_type.fn_ret : F1uxType::make(TypeKind::Void);
+        int64_t ret_slot = agg_dest_off;
+        if (ret_t.is_aggregate() && ret_slot == 0) {
+            ret_slot = alloc_stack(std::max<int64_t>(8, ret_t.size_bytes()), ret_t.align_bytes());
+        }
+        emit_abi_call("", arg_slots, false, ret_t, ret_slot, fn_slot);
+        return true;
     }
 
     bool emit_call(Expr& e, int64_t agg_dest_off, std::string& err) {
@@ -6641,6 +7760,14 @@ private:
         else if (target_fn == "tensor_add")                  target_fn = "f1ux_tensor_add";
         else if (target_fn == "relu")                        target_fn = "f1ux_relu";
 
+        auto loc_it = locals_.find(e.str_val);
+        if (loc_it != locals_.end() && loc_it->second.type.kind == TypeKind::FnPtr) {
+            const int64_t fn_slot = alloc_stack(8, 8);
+            body_os_ << "    mov rax, qword ptr [rbp - " << loc_it->second.rbp_offset << "]\n";
+            body_os_ << "    mov qword ptr [rbp - " << fn_slot << "], rax\n";
+            return emit_indirect_fn_call(loc_it->second.type, fn_slot, e.args, e.line, e.col, e.len, agg_dest_off, err);
+        }
+
         auto sig_it = fn_sigs_.find(target_fn);
         if (sig_it == fn_sigs_.end()) {
             err = diag_err("E004", e.line, e.col, std::max(1, e.len),
@@ -6717,6 +7844,30 @@ private:
                 evaluated.push_back({param_t, ptr_slot});
                 continue;
             }
+            // массив как slice[T]: собрать дескриптор {указатель на данные, длина},
+            // иначе emit_store_expr_to_slot копирует байты массива вместо дескриптора
+            if (param_t.kind == TypeKind::Slice && arg_expr.inferred_type.kind == TypeKind::Array) {
+                const F1uxType arr_t = arg_expr.inferred_type;
+                int64_t base_off = 0;
+                if (arg_expr.kind == Expr::Kind::Var) {
+                    auto vit = locals_.find(arg_expr.str_val);
+                    if (vit == locals_.end()) {
+                        err = diag_err("E004", arg_expr.line, arg_expr.col, arg_expr.len,
+                                       "Array argument must be a local variable");
+                        return false;
+                    }
+                    base_off = vit->second.rbp_offset;
+                } else {
+                    base_off = alloc_stack(std::max<int64_t>(8, arr_t.size_bytes()), arr_t.align_bytes());
+                    if (!emit_store_expr_to_slot(arg_expr, arr_t, base_off, err)) return false;
+                }
+                const int64_t slot = alloc_stack(16, 8);
+                body_os_ << "    lea rax, [rbp - " << base_off << "]\n";
+                body_os_ << "    mov qword ptr [rbp - " << slot << "], rax\n";
+                body_os_ << "    mov qword ptr [rbp - " << (slot - 8) << "], " << arr_t.array_len << "\n";
+                evaluated.push_back({param_t, slot});
+                continue;
+            }
             const int64_t slot = alloc_stack(std::max<int64_t>(8, param_t.size_bytes()), param_t.align_bytes());
             if (!emit_store_expr_to_slot(arg_expr, param_t, slot, err)) return false;
             evaluated.push_back({param_t, slot});
@@ -6733,7 +7884,8 @@ private:
                        const std::vector<std::pair<F1uxType, int64_t>>& args,
                        bool is_variadic,
                        const F1uxType& ret_type,
-                       int64_t agg_ret_slot) {
+                       int64_t agg_ret_slot,
+                       int64_t fn_ptr_slot = 0) {
         static const char* kSysVInt64[]  = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
         static const char* kWin64Int64[] = {"rcx", "rdx", "r8",  "r9"};
 
@@ -6774,9 +7926,21 @@ private:
                 }
                 ++slot;
             }
-            body_os_ << "    call " << mangle_sym(c_name) << "\n";
-            if (!hidden_ret && ret_type.kind == TypeKind::Vec2) {
-                body_os_ << "    mov qword ptr [rbp - " << agg_ret_slot << "], rax\n";
+            if (fn_ptr_slot != 0) {
+                body_os_ << "    mov r11, qword ptr [rbp - " << fn_ptr_slot << "]\n";
+                body_os_ << "    call r11\n";
+            } else {
+                body_os_ << "    call " << mangle_sym(c_name) << "\n";
+            }
+            if (!hidden_ret && ret_type.is_aggregate()) {
+                // ≤8 байт Win64 возвращает в rax (Vec2 — тоже qword)
+                const int64_t rsz = ret_type.size_bytes();
+                if (rsz <= 8) {
+                    if (rsz == 1)      body_os_ << "    mov byte ptr [rbp - " << agg_ret_slot << "], al\n";
+                    else if (rsz == 2) body_os_ << "    mov word ptr [rbp - " << agg_ret_slot << "], ax\n";
+                    else if (rsz == 4) body_os_ << "    mov dword ptr [rbp - " << agg_ret_slot << "], eax\n";
+                    else               body_os_ << "    mov qword ptr [rbp - " << agg_ret_slot << "], rax\n";
+                }
             }
             return;
         }
@@ -6852,7 +8016,12 @@ private:
                 body_os_ << "    mov al, " << std::min(8, xmm_idx) << "\n";
             }
         }
-        body_os_ << "    call " << mangle_sym(c_name) << "\n";
+        if (fn_ptr_slot != 0) {
+            body_os_ << "    mov r11, qword ptr [rbp - " << fn_ptr_slot << "]\n";
+            body_os_ << "    call r11\n";
+        } else {
+            body_os_ << "    call " << mangle_sym(c_name) << "\n";
+        }
 
         if (ret_type.kind == TypeKind::Str || ret_type.kind == TypeKind::Slice) {
             body_os_ << "    mov qword ptr [rbp - " << agg_ret_slot << "], rax\n";
@@ -6862,6 +8031,13 @@ private:
         } else if (ret_type.kind == TypeKind::Vec3 || ret_type.kind == TypeKind::Vec4) {
             body_os_ << "    movq qword ptr [rbp - " << agg_ret_slot << "], xmm0\n";
             body_os_ << "    movq qword ptr [rbp - " << (agg_ret_slot - 8) << "], xmm1\n";
+        } else if (ret_type.is_aggregate() && !uses_hidden_sret(ret_type)) {
+            // маленький агрегат вернулся в rax — сохранить ровно его размер
+            const int64_t rsz = ret_type.size_bytes();
+            if (rsz == 1)      body_os_ << "    mov byte ptr [rbp - " << agg_ret_slot << "], al\n";
+            else if (rsz == 2) body_os_ << "    mov word ptr [rbp - " << agg_ret_slot << "], ax\n";
+            else if (rsz == 4) body_os_ << "    mov dword ptr [rbp - " << agg_ret_slot << "], eax\n";
+            else               body_os_ << "    mov qword ptr [rbp - " << agg_ret_slot << "], rax\n";
         }
     }
 

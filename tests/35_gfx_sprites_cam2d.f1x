@@ -1,0 +1,28 @@
+# EXPECT_OUT: GFX2D_SPRITES_CAM2D_OK
+import gfx
+
+fn main() -> i32:
+    let cam = gfx.Camera2D(
+        target: vec2(100.0, 50.0),
+        offset: vec2(640.0, 360.0),
+        zoom: 1.5,
+        rotation: 0.25
+    )
+
+    let tex = gfx.load_texture("missing_sprite.png")
+    defer tex.destroy()
+
+    let win = gfx.Window("Test", 320, 240)
+    defer win.close()
+    if win.is_open():
+        win.clear(gfx.Color.Black)
+        gfx.begin_2d(cam)
+        win.draw_texture(tex, 10.0, 20.0, 64.0, 64.0)
+        win.draw_sprite(tex, 0.0, 0.0, 32.0, 32.0, 50.0, 50.0, 64.0, 64.0, 0.5, gfx.Color.White)
+        win.draw_rect(0.0, 0.0, 40.0, 40.0, gfx.Color.Cyan, 4.0)
+        gfx.end_2d()
+        win.text("HUD", 10.0, 10.0, 16.0, gfx.Color.White)
+        win.present()
+
+    print("GFX2D_SPRITES_CAM2D_OK")
+    return 0

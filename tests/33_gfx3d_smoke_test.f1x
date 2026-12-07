@@ -1,0 +1,42 @@
+import gfx
+import gfx3d
+import mem
+
+fn main() -> i32:
+    let ar = mem.arena_create(2 * 1024 * 1024)
+    defer ar.destroy()
+
+    let cam = gfx3d.Camera(
+        pos: vec3(0.0, 2.0, 5.0),
+        target: vec3(0.0, 0.0, 0.0),
+        fov: 60.0
+    )
+
+    let cube = gfx3d.mesh_cube(1.0)
+    defer cube.destroy()
+
+    let sphere = gfx3d.mesh_sphere(0.5, 12)
+    defer sphere.destroy()
+
+    let plane = gfx3d.mesh_plane(4.0, 4.0)
+    defer plane.destroy()
+
+    # Verify draw submission without crashing even before/outside active window
+    gfx3d.ambient(gfx.Color.White, 0.2)
+    gfx3d.light_dir(vec3(-1.0, -2.0, -1.0), gfx.Color.White, 1.0)
+    gfx3d.light_point(vec3(1.0, 2.0, 1.0), gfx.Color.Cyan, 8.0, 1.0)
+    gfx3d.draw_grid(10, 1.0)
+    gfx3d.draw_mesh(cube, pos: vec3(0.0, 0.5, 0.0))
+    gfx3d.draw_mesh(sphere, pos: vec3(1.5, 0.5, 0.0))
+    gfx3d.draw_mesh(plane, pos: vec3(0.0, 0.0, 0.0))
+    gfx3d.draw_line_3d(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+
+    let sm = gfx3d.load_skinned_fbx("missing_rig.fbx", ar)
+    defer sm.destroy()
+    sm.update(0, 0.5)
+    gfx3d.draw_skinned_mesh(sm, pos: vec3(0.0, 0.0, 0.0))
+
+    gfx3d.end()
+
+    print("GFX3D SMOKE TEST PASSED")
+    return 0

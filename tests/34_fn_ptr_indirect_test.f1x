@@ -1,0 +1,57 @@
+struct EngineAPI:
+    version: u32
+    log: fn(msg: str)
+    add: fn(a: i32, b: i32) -> i32
+    get_magic: fn() -> u32
+
+struct ModCallbacks:
+    on_init: fn(api: *EngineAPI) -> i32
+    on_tick: fn(dt: f32)
+
+fn my_log(msg: str):
+    print("LOG:", msg)
+
+fn my_add(a: i32, b: i32) -> i32:
+    return a + b
+
+fn my_magic() -> u32:
+    return 42
+
+fn mod_init_impl(api: *EngineAPI) -> i32:
+    api.log("Hello from ModCallbacks!")
+    let s = api.add(19, 23)
+    let m = api.get_magic()
+    if s != 42 or m != 42:
+        return 1
+    return 0
+
+fn mod_tick_impl(dt: f32):
+    if dt < 0.0:
+        print("negative dt")
+
+fn main() -> i32:
+    let cb: fn(i32, i32) -> i32 = my_add
+    if cb(15, 27) != 42:
+        print("FAIL: local indirect call")
+        return 1
+
+    let api = EngineAPI(
+        version: 1,
+        log: my_log,
+        add: my_add,
+        get_magic: my_magic
+    )
+
+    let mods = ModCallbacks(
+        on_init: mod_init_impl,
+        on_tick: mod_tick_impl
+    )
+
+    let rc = mods.on_init(&api)
+    if rc != 0:
+        print("FAIL: mods.on_init")
+        return 1
+
+    mods.on_tick(0.016)
+    print("FN PTR & INDIRECT CALL TEST PASSED")
+    return 0

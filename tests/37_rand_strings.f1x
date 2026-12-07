@@ -1,0 +1,52 @@
+# EXPECT_OUT: RAND_STRINGS_OK
+import math
+import strings
+import input
+import mem
+
+fn main() -> i32:
+    let ar = mem.arena_create(65536)
+    defer ar.destroy()
+
+    math.seed(42)
+    let r1 = math.rand_i32(1, 100)
+    let r2 = math.rand_f32()
+    let r3 = math.rand_range(-5.0, 5.0)
+    if r1 < 1 or r1 > 100:
+        print("FAIL rand_i32")
+        return 1
+    if r2 < 0.0 or r2 >= 1.0:
+        print("FAIL rand_f32")
+        return 1
+    if r3 < -5.0 or r3 >= 5.0:
+        print("FAIL rand_range")
+        return 1
+
+    # Re-seed determinism
+    math.seed(42)
+    let r1_again = math.rand_i32(1, 100)
+    if r1 != r1_again:
+        print("FAIL seed determinism")
+        return 1
+
+    let s_i = strings.from_i64(-12345, ar)
+    let s_f = strings.from_f32(3.14159, 2, ar)
+    let hud = strings.concat("HP: ", s_i, ar)
+    let hud2 = strings.concat(hud, " | FPS: ", ar)
+    let hud3 = strings.concat(hud2, s_f, ar)
+    if not strings.starts_with(hud3, "HP: -12345"):
+        print("FAIL from_i64/concat")
+        return 1
+    if not strings.contains(hud3, "3.14"):
+        print("FAIL from_f32")
+        return 1
+
+    let gp = input.gamepad_connected(0)
+    let gb = input.gamepad_button(0, 0)
+    let ga = input.gamepad_axis(0, 0)
+    if gp and gb and ga > 999.0:
+        print("unreachable")
+
+    print(hud3)
+    print("RAND_STRINGS_OK")
+    return 0

@@ -1,7 +1,7 @@
 # F1UX
 
 <p align="left">
-  <img src="https://img.shields.io/badge/SPEC-V1.1--X86__64-FF5500?style=flat-square&labelColor=0A0A0C" alt="Spec">
+  <img src="https://img.shields.io/badge/SPEC-V1.4.1--X86__64-FF5500?style=flat-square&labelColor=0A0A0C" alt="Spec">
   <img src="https://img.shields.io/badge/GC-ZERO--GC-00E5FF?style=flat-square&labelColor=0A0A0C" alt="Zero GC">
   <img src="https://img.shields.io/badge/ABI-C%20COMPATIBLE-444444?style=flat-square&labelColor=0A0A0C" alt="C ABI">
   <img src="https://img.shields.io/badge/PLATFORM-LINUX%20%7C%20WINDOWS%20%7C%20MACOS-222222?style=flat-square&labelColor=0A0A0C" alt="Platforms">

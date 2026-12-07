@@ -439,6 +439,7 @@ F1UX_API void      f1ux_gfx_run(const F1uxGfxConfig* config);
 F1UX_API void      f1ux_gfx_run_loop(int32_t width, int32_t height, const char* title,
                                      F1uxGfxCallback frame_cb, void* user_data);
 F1UX_API void      f1ux_gfx_quit(void);
+F1UX_API void      f1ux_gfx_set_vsync(bool enabled);
 F1UX_API void*     f1ux_window_open(const char* title, int32_t width, int32_t height);
 F1UX_API bool      f1ux_window_is_open(void* win);
 F1UX_API void      f1ux_window_present(void* win);
@@ -636,6 +637,9 @@ F1UX_API F1uxStr   f1ux_str_trim(F1uxStr s);
 F1UX_API F1uxSlice f1ux_str_split(F1uxStr s, F1uxStr delim, F1uxArena* arena);
 F1UX_API int64_t   f1ux_str_parse_i64(F1uxStr s);
 F1UX_API float     f1ux_str_parse_f32(F1uxStr s);
+F1UX_API F1uxStr   f1ux_str_from_i64(int64_t val, F1uxArena* arena);
+F1UX_API F1uxStr   f1ux_str_from_f32(float val, int32_t precision, F1uxArena* arena);
+F1UX_API F1uxStr   f1ux_strings_concat(F1uxStr a, F1uxStr b, F1uxArena* arena);
 
 F1UX_API F1uxSlice f1ux_os_args(void);
 F1UX_API F1uxStr   f1ux_os_env(const char* name);
@@ -697,6 +701,212 @@ F1UX_API F1uxStr      f1ux_json_as_str(const F1uxJsonVal* val);
 F1UX_API int64_t      f1ux_json_as_i64(const F1uxJsonVal* val);
 F1UX_API double       f1ux_json_as_f64(const F1uxJsonVal* val);
 F1UX_API bool         f1ux_json_as_bool(const F1uxJsonVal* val);
+
+/* ============================================================================
+ * 3D Graphics Module (gfx3d)
+ * ============================================================================ */
+
+typedef struct F1uxVertex3D {
+    float pos[3];    /* location = 0 */
+    float normal[3]; /* location = 1 */
+    float uv[2];     /* location = 2 */
+} F1uxVertex3D;
+
+typedef struct F1uxCamera3D_V2 {
+    F1uxVec3 pos;
+    F1uxVec3 target;
+    F1uxVec3 up;
+    float    fov;
+    float    near_plane;
+    float    far_plane;
+} F1uxCamera3D_V2;
+
+typedef struct F1uxMesh3D {
+    uint32_t vao;
+    uint32_t vbo;
+    uint32_t ebo;
+    int32_t  index_count;
+} F1uxMesh3D;
+
+typedef struct F1uxTexture3D {
+    uint32_t id;
+    int32_t  width;
+    int32_t  height;
+} F1uxTexture3D;
+
+typedef struct F1uxShader3D {
+    uint32_t program_id;
+} F1uxShader3D;
+
+F1UX_API void          f1ux_gfx3d_begin(void* win, const F1uxCamera3D_V2* cam);
+F1UX_API void          f1ux_gfx3d_end(void);
+F1UX_API void          f1ux_gfx3d_wireframe(bool enabled);
+F1UX_API void          f1ux_gfx3d_render_pass(void);
+
+F1UX_API void          f1ux_gfx3d_ambient(F1uxColor color, float intensity);
+F1UX_API void          f1ux_gfx3d_light_dir(F1uxVec3 dir, F1uxColor color, float intensity);
+F1UX_API void          f1ux_gfx3d_light_point(F1uxVec3 pos, F1uxColor color, float radius, float intensity);
+
+F1UX_API F1uxShader3D  f1ux_gfx3d_shader_load(const char* vert_path, const char* frag_path);
+F1UX_API F1uxShader3D  f1ux_gfx3d_shader_from_source(const char* vert_src, const char* frag_src);
+F1UX_API void          f1ux_gfx3d_use_shader(F1uxShader3D sh);
+F1UX_API void          f1ux_gfx3d_use_shader_default(void);
+F1UX_API void          f1ux_gfx3d_shader_set_i32(F1uxShader3D* sh, const char* name, int32_t val);
+F1UX_API void          f1ux_gfx3d_shader_set_f32(F1uxShader3D* sh, const char* name, float val);
+F1UX_API void          f1ux_gfx3d_shader_set_vec2(F1uxShader3D* sh, const char* name, F1uxVec2 val);
+F1UX_API void          f1ux_gfx3d_shader_set_vec3(F1uxShader3D* sh, const char* name, F1uxVec3 val);
+F1UX_API void          f1ux_gfx3d_shader_set_vec4(F1uxShader3D* sh, const char* name, F1uxColor val);
+F1UX_API void          f1ux_gfx3d_shader_set_mat4(F1uxShader3D* sh, const char* name, const F1uxMat4* val);
+F1UX_API void          f1ux_gfx3d_shader_set_texture(F1uxShader3D* sh, const char* name, int32_t slot, F1uxTexture3D tex);
+F1UX_API void          f1ux_gfx3d_shader_destroy(F1uxShader3D* sh);
+
+F1UX_API F1uxMesh3D    f1ux_gfx3d_mesh_create(const F1uxVec3* verts, int64_t n_verts,
+                                              const F1uxVec3* normals, int64_t n_normals,
+                                              const F1uxVec2* uvs, int64_t n_uvs,
+                                              const uint32_t* indices, int64_t n_indices);
+F1UX_API F1uxMesh3D    f1ux_gfx3d_mesh_cube(float size);
+F1UX_API F1uxMesh3D    f1ux_gfx3d_mesh_sphere(float radius, int32_t rings);
+F1UX_API F1uxMesh3D    f1ux_gfx3d_mesh_plane(float width, float depth);
+F1UX_API F1uxMesh3D    f1ux_gfx3d_load_obj(const char* path, F1uxArena* ar);
+F1UX_API F1uxMesh3D    f1ux_gfx3d_load_fbx(const char* path, F1uxArena* ar);
+F1UX_API void          f1ux_gfx3d_mesh_destroy(F1uxMesh3D* m);
+
+F1UX_API F1uxTexture3D f1ux_gfx3d_load_texture(const char* path);
+F1UX_API void          f1ux_gfx3d_texture_destroy(F1uxTexture3D* tex);
+
+F1UX_API void          f1ux_gfx3d_draw_mesh(F1uxMesh3D m, F1uxVec3 pos, F1uxVec3 rot, F1uxVec3 scale, F1uxColor color);
+F1UX_API void          f1ux_gfx3d_draw_mesh_tex(F1uxMesh3D m, F1uxTexture3D tex, F1uxVec3 pos, F1uxVec3 rot, F1uxVec3 scale, F1uxColor tint);
+F1UX_API void          f1ux_gfx3d_draw_mesh_mat(F1uxMesh3D m, const F1uxMat4* transform, F1uxColor color);
+F1UX_API void          f1ux_gfx3d_draw_line_3d(F1uxVec3 p1, F1uxVec3 p2, F1uxColor color);
+F1UX_API void          f1ux_gfx3d_draw_grid(int32_t slices, float spacing);
+
+typedef struct F1uxVertexSkinned {
+    float pos[3];     /* location = 0 */
+    float normal[3];  /* location = 1 */
+    float uv[2];      /* location = 2 */
+    float joints[4];  /* location = 3 */
+    float weights[4]; /* location = 4 */
+} F1uxVertexSkinned;
+
+typedef struct F1uxSkinnedMesh {
+    void*    handle;
+    uint32_t vbo;
+    uint32_t ebo;
+    int32_t  index_count;
+} F1uxSkinnedMesh;
+
+F1UX_STATIC_ASSERT(sizeof(F1uxSkinnedMesh) == 24, "F1uxSkinnedMesh must be 24 bytes");
+
+F1UX_API void f1ux_gfx3d_load_skinned_fbx_out(const char* path, F1uxArena* ar, F1uxSkinnedMesh* out);
+F1UX_API void f1ux_gfx3d_skinned_mesh_update(F1uxSkinnedMesh* m, int32_t anim_index, float time);
+F1UX_API void f1ux_gfx3d_skinned_mesh_destroy(F1uxSkinnedMesh* m);
+F1UX_API void f1ux_gfx3d_draw_skinned_mesh_ptr(const F1uxSkinnedMesh* m, F1uxVec3 pos, F1uxVec3 rot, F1uxVec3 scale, F1uxColor color);
+
+/* ============================================================================
+ * Geometry, Collisions & Raycast (math / gfx3d)
+ * ============================================================================ */
+
+typedef struct F1uxAABB {
+    F1uxVec3 min;
+    F1uxVec3 max;
+} F1uxAABB;
+
+typedef struct F1uxSphere {
+    F1uxVec3 center;
+    float    radius;
+} F1uxSphere;
+
+typedef struct F1uxRay {
+    F1uxVec3 origin;
+    F1uxVec3 dir;
+} F1uxRay;
+
+typedef struct F1uxRayHit {
+    bool     hit;
+    float    distance;
+    F1uxVec3 point;
+    F1uxVec3 normal;
+} F1uxRayHit;
+
+F1UX_STATIC_ASSERT(sizeof(F1uxAABB) == 24,   "F1uxAABB must be 24 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxSphere) == 16, "F1uxSphere must be 16 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxRay) == 24,    "F1uxRay must be 24 bytes");
+F1UX_STATIC_ASSERT(sizeof(F1uxRayHit) == 32, "F1uxRayHit must be 32 bytes");
+
+F1UX_API bool f1ux_math_check_aabb(const F1uxAABB* a, const F1uxAABB* b);
+F1UX_API bool f1ux_math_check_sphere(const F1uxSphere* a, const F1uxSphere* b);
+F1UX_API bool f1ux_math_check_aabb_sphere(const F1uxAABB* box, const F1uxSphere* s);
+F1UX_API void f1ux_math_raycast_aabb_out(const F1uxRay* ray, const F1uxAABB* box, F1uxRayHit* out);
+F1UX_API void f1ux_math_raycast_sphere_out(const F1uxRay* ray, const F1uxSphere* s, F1uxRayHit* out);
+F1UX_API void f1ux_gfx3d_screen_to_ray_out(void* win, const F1uxCamera3D_V2* cam, F1uxVec2 screen_pos, F1uxRay* out);
+
+F1UX_API void    f1ux_math_seed(int64_t s);
+F1UX_API int32_t f1ux_math_rand_i32(int32_t min_val, int32_t max_val);
+F1UX_API float   f1ux_math_rand_f32(void);
+F1UX_API float   f1ux_math_rand_range(float min_val, float max_val);
+
+F1UX_API bool    f1ux_gamepad_connected(int32_t pad_id);
+F1UX_API bool    f1ux_gamepad_button(int32_t pad_id, int32_t btn);
+F1UX_API float   f1ux_gamepad_axis(int32_t pad_id, int32_t axis);
+
+typedef struct F1uxTexture2D {
+    uint32_t id;
+    uint32_t view_id;
+    int32_t  width;
+    int32_t  height;
+} F1uxTexture2D;
+
+typedef struct F1uxCamera2D {
+    F1uxVec2 target;
+    F1uxVec2 offset;
+    float    zoom;
+    float    rotation;
+} F1uxCamera2D;
+
+F1UX_API unsigned char* f1ux_stbi_load_rgba(const char* path, int* out_w, int* out_h);
+F1UX_API void           f1ux_stbi_image_free(void* pixels);
+
+F1UX_API void f1ux_gfx_load_texture_out(const char* path, F1uxTexture2D* out);
+F1UX_API void f1ux_gfx_texture_destroy(F1uxTexture2D* tex);
+F1UX_API void f1ux_gfx_begin_2d(const F1uxCamera2D* cam);
+F1UX_API void f1ux_gfx_end_2d(void);
+F1UX_API void f1ux_draw_texture(const F1uxTexture2D* tex, float x, float y, float w, float h, F1uxColor tint);
+F1UX_API void f1ux_draw_sprite(const F1uxTexture2D* tex,
+                               float src_x, float src_y, float src_w, float src_h,
+                               float dst_x, float dst_y, float dst_w, float dst_h,
+                               float rot, F1uxColor tint);
+
+/* ============================================================================
+ * Audio Module (audio, miniaudio)
+ * ============================================================================ */
+
+typedef struct F1uxSound {
+    void* handle;
+} F1uxSound;
+
+typedef struct F1uxMusic {
+    void* handle;
+} F1uxMusic;
+
+F1UX_API bool f1ux_audio_init(void);
+F1UX_API void f1ux_audio_shutdown(void);
+F1UX_API void f1ux_audio_set_master_volume(float vol);
+
+F1UX_API void f1ux_audio_load_sound_out(const char* path, F1uxSound* out);
+F1UX_API void f1ux_audio_sound_play(F1uxSound* s);
+F1UX_API void f1ux_audio_sound_stop(F1uxSound* s);
+F1UX_API void f1ux_audio_sound_set_volume(F1uxSound* s, float vol);
+F1UX_API void f1ux_audio_sound_set_pitch(F1uxSound* s, float pitch);
+F1UX_API void f1ux_audio_sound_destroy(F1uxSound* s);
+
+F1UX_API void f1ux_audio_load_music_out(const char* path, F1uxMusic* out);
+F1UX_API void f1ux_audio_music_play(F1uxMusic* m);
+F1UX_API void f1ux_audio_music_pause(F1uxMusic* m);
+F1UX_API void f1ux_audio_music_stop(F1uxMusic* m);
+F1UX_API void f1ux_audio_music_set_loop(F1uxMusic* m, bool loop);
+F1UX_API void f1ux_audio_music_set_volume(F1uxMusic* m, float vol);
+F1UX_API bool f1ux_audio_music_is_playing(const F1uxMusic* m);
+F1UX_API void f1ux_audio_music_destroy(F1uxMusic* m);
 
 #ifdef __cplusplus
 }

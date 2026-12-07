@@ -12,6 +12,27 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+    #include <xinput.h>
+    static DWORD f1ux_xinput_get_state(DWORD idx, XINPUT_STATE* st) {
+        typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD, XINPUT_STATE*);
+        static PFN_XInputGetState pfn = nullptr;
+        static bool searched = false;
+        if (!searched) {
+            searched = true;
+            HMODULE hm = LoadLibraryA("xinput1_4.dll");
+            if (!hm) hm = LoadLibraryA("xinput1_3.dll");
+            if (!hm) hm = LoadLibraryA("xinput9_1_0.dll");
+            if (hm) pfn = reinterpret_cast<PFN_XInputGetState>(GetProcAddress(hm, "XInputGetState"));
+        }
+        return pfn ? pfn(idx, st) : ERROR_DEVICE_NOT_CONNECTED;
+    }
+#endif
+
 #define SOKOL_IMPL
 #if defined(_WIN32) && !defined(SOKOL_D3D11)
     #define SOKOL_D3D11
@@ -48,12 +69,16 @@
 #include "third_party/stb_truetype.h"
 
 #if F1UX_USE_GLFW
+uint32_t f1ux_internal_default_2d_view_id(bool* out_linear);
+
 namespace {
     GLFWwindow* g_glfw_win      = nullptr;
     bool        g_cursor_locked = false;
 }
 #elif defined(_WIN32)
 #include <windows.h>
+uint32_t f1ux_internal_default_2d_view_id(bool* out_linear);
+
 namespace {
     LPVOID g_caller_fiber = nullptr;
     LPVOID g_sapp_fiber   = nullptr;
@@ -62,6 +87,8 @@ namespace {
 }
 #else
 #include <ucontext.h>
+uint32_t f1ux_internal_default_2d_view_id(bool* out_linear);
+
 namespace {
     ucontext_t g_caller_ctx{};
     ucontext_t g_sapp_ctx{};
@@ -70,6 +97,8 @@ namespace {
     bool   g_win_closed   = false;
 }
 #endif
+
+uint32_t f1ux_internal_default_2d_view_id(bool* out_linear);
 
 namespace {
 
@@ -97,8 +126,21 @@ struct Batch2DVertex {
 struct Batch2DUniforms {
     float screen_w;
     float screen_h;
-    float pad0;
-    float pad1;
+    float cam_zoom;
+    float cam_rot;
+    float cam_tx;
+    float cam_ty;
+    float cam_ox;
+    float cam_oy;
+};
+
+struct Batch2DCmd {
+    uint32_t     index_offset;
+    uint32_t     index_count;
+    uint32_t     view_id;
+    bool         linear_smp;
+    bool         use_cam;
+    F1uxCamera2D cam;
 };
 
 struct UiState {
@@ -162,6 +204,9 @@ struct GfxState {
 
     std::vector<Batch2DVertex> vertices;
     std::vector<uint32_t>      indices;
+    std::vector<Batch2DCmd>    cmds;
+    bool                       cam_2d_active = false;
+    F1uxCamera2D               cam_2d{};
 
     UiState ui;
 };
@@ -352,6 +397,7 @@ void build_font_atlas_rgba(std::vector<uint32_t>& out_pixels) {
 const char* kGlslVs2D = R"(
 #version 330
 uniform vec4 u_screen;
+uniform vec4 u_cam;
 in vec4 a_pos;
 in vec2 a_uv;
 in vec4 a_params;
@@ -361,8 +407,15 @@ out vec4 v_params;
 out vec4 v_color;
 out float v_mode;
 void main() {
-    float nx = (a_pos.x / max(u_screen.x, 1.0)) * 2.0 - 1.0;
-    float ny = 1.0 - (a_pos.y / max(u_screen.y, 1.0)) * 2.0;
+    vec2 p = a_pos.xy;
+    if (u_screen.z > 0.0) {
+        vec2 d = p - u_cam.xy;
+        float c = cos(u_screen.w);
+        float s = sin(u_screen.w);
+        p = vec2(d.x * c - d.y * s, d.x * s + d.y * c) * u_screen.z + u_cam.zw;
+    }
+    float nx = (p.x / max(u_screen.x, 1.0)) * 2.0 - 1.0;
+    float ny = 1.0 - (p.y / max(u_screen.y, 1.0)) * 2.0;
     gl_Position = vec4(nx, ny, 0.0, 1.0);
     v_mode   = a_pos.z;
     v_uv     = a_uv;
@@ -396,11 +449,13 @@ void main() {
         float d  = length(v_uv) - v_params.z;
         float aa = 1.0 - smoothstep(-0.75, 0.75, d);
         frag_color = vec4(v_color.rgb, v_color.a * aa);
-    } else {
+    } else if (v_mode < 3.5) {
         float r  = min(v_params.z, min(v_params.x, v_params.y));
         float d  = abs(sd_round_box(v_uv, v_params.xy, r)) - 0.5 * v_params.w;
         float aa = 1.0 - smoothstep(-0.75, 0.75, d);
         frag_color = vec4(v_color.rgb, v_color.a * aa);
+    } else {
+        frag_color = texture(u_tex, v_uv) * v_color;
     }
 }
 )";
@@ -408,6 +463,7 @@ void main() {
 const char* kHlslVs2D = R"(
 cbuffer params : register(b0) {
     float4 u_screen;
+    float4 u_cam;
 };
 struct vs_in {
     float4 pos    : ATTR0;
@@ -424,8 +480,15 @@ struct vs_out {
 };
 vs_out main(vs_in inp) {
     vs_out outp;
-    float nx = (inp.pos.x / max(u_screen.x, 1.0)) * 2.0 - 1.0;
-    float ny = 1.0 - (inp.pos.y / max(u_screen.y, 1.0)) * 2.0;
+    float2 p = inp.pos.xy;
+    if (u_screen.z > 0.0) {
+        float2 d = p - u_cam.xy;
+        float c = cos(u_screen.w);
+        float s = sin(u_screen.w);
+        p = float2(d.x * c - d.y * s, d.x * s + d.y * c) * u_screen.z + u_cam.zw;
+    }
+    float nx = (p.x / max(u_screen.x, 1.0)) * 2.0 - 1.0;
+    float ny = 1.0 - (p.y / max(u_screen.y, 1.0)) * 2.0;
     outp.pos    = float4(nx, ny, 0.0, 1.0);
     outp.uv     = inp.uv;
     outp.params = inp.params;
@@ -461,11 +524,13 @@ float4 main(ps_in inp) : SV_Target0 {
         float d  = length(inp.uv) - inp.params.z;
         float aa = 1.0 - smoothstep(-0.75, 0.75, d);
         return float4(inp.color.rgb, inp.color.a * aa);
-    } else {
+    } else if (inp.mode < 3.5) {
         float r  = min(inp.params.z, min(inp.params.x, inp.params.y));
         float d  = abs(sd_round_box(inp.uv, inp.params.xy, r)) - 0.5 * inp.params.w;
         float aa = 1.0 - smoothstep(-0.75, 0.75, d);
         return float4(inp.color.rgb, inp.color.a * aa);
+    } else {
+        return u_tex_t.Sample(u_tex_s, inp.uv) * inp.color;
     }
 }
 )";
@@ -475,6 +540,7 @@ const char* kMslVs2D = R"(
 using namespace metal;
 struct Params {
     float4 u_screen;
+    float4 u_cam;
 };
 struct VsIn {
     float4 pos    [[attribute(0)]];
@@ -491,8 +557,15 @@ struct VsOut {
 };
 vertex VsOut _main(VsIn inp [[stage_in]], constant Params& u [[buffer(0)]]) {
     VsOut outp;
-    float nx = (inp.pos.x / max(u.u_screen.x, 1.0)) * 2.0 - 1.0;
-    float ny = 1.0 - (inp.pos.y / max(u.u_screen.y, 1.0)) * 2.0;
+    float2 p = inp.pos.xy;
+    if (u.u_screen.z > 0.0) {
+        float2 d = p - u.u_cam.xy;
+        float c = cos(u.u_screen.w);
+        float s = sin(u.u_screen.w);
+        p = float2(d.x * c - d.y * s, d.x * s + d.y * c) * u.u_screen.z + u.u_cam.zw;
+    }
+    float nx = (p.x / max(u.u_screen.x, 1.0)) * 2.0 - 1.0;
+    float ny = 1.0 - (p.y / max(u.u_screen.y, 1.0)) * 2.0;
     outp.pos    = float4(nx, ny, 0.0, 1.0);
     outp.uv     = inp.uv;
     outp.params = inp.params;
@@ -530,11 +603,13 @@ fragment float4 _main(FsIn inp [[stage_in]],
         float d  = length(inp.uv) - inp.params.z;
         float aa = 1.0 - smoothstep(-0.75, 0.75, d);
         return float4(inp.color.rgb, inp.color.a * aa);
-    } else {
+    } else if (inp.mode < 3.5) {
         float r  = min(inp.params.z, min(inp.params.x, inp.params.y));
         float d  = abs(sd_round_box(inp.uv, inp.params.xy, r)) - 0.5 * inp.params.w;
         float aa = 1.0 - smoothstep(-0.75, 0.75, d);
         return float4(inp.color.rgb, inp.color.a * aa);
+    } else {
+        return u_tex.sample(u_smp, inp.uv) * inp.color;
     }
 }
 )";
@@ -613,10 +688,37 @@ uint64_t fnv1a_hash(const char* str) {
     return h;
 }
 
-void push_quad(const Batch2DVertex& v0, const Batch2DVertex& v1,
-               const Batch2DVertex& v2, const Batch2DVertex& v3) {    if (g_gfx.vertices.size() + 4 > static_cast<size_t>(kMaxBatchVertices)) {
+void push_quad_tex(const Batch2DVertex& v0, const Batch2DVertex& v1,
+                   const Batch2DVertex& v2, const Batch2DVertex& v3,
+                   uint32_t override_view_id, bool override_linear) {
+    if (g_gfx.vertices.size() + 4 > static_cast<size_t>(kMaxBatchVertices)) {
         return;
     }
+    bool linear = false;
+    uint32_t view_id = override_view_id;
+    if (view_id != 0) {
+        linear = override_linear;
+    } else {
+        view_id = ::f1ux_internal_default_2d_view_id(&linear);
+    }
+
+    const bool need_new = g_gfx.cmds.empty() ||
+                          g_gfx.cmds.back().view_id != view_id ||
+                          g_gfx.cmds.back().linear_smp != linear ||
+                          g_gfx.cmds.back().use_cam != g_gfx.cam_2d_active ||
+                          (g_gfx.cam_2d_active &&
+                           std::memcmp(&g_gfx.cmds.back().cam, &g_gfx.cam_2d, sizeof(F1uxCamera2D)) != 0);
+    if (need_new) {
+        Batch2DCmd cmd{};
+        cmd.index_offset = static_cast<uint32_t>(g_gfx.indices.size());
+        cmd.index_count  = 0;
+        cmd.view_id      = view_id;
+        cmd.linear_smp   = linear;
+        cmd.use_cam      = g_gfx.cam_2d_active;
+        cmd.cam          = g_gfx.cam_2d;
+        g_gfx.cmds.push_back(cmd);
+    }
+
     const uint32_t base = static_cast<uint32_t>(g_gfx.vertices.size());
     g_gfx.vertices.push_back(v0);
     g_gfx.vertices.push_back(v1);
@@ -629,6 +731,13 @@ void push_quad(const Batch2DVertex& v0, const Batch2DVertex& v1,
     g_gfx.indices.push_back(base + 0);
     g_gfx.indices.push_back(base + 2);
     g_gfx.indices.push_back(base + 3);
+
+    g_gfx.cmds.back().index_count += 6;
+}
+
+void push_quad(const Batch2DVertex& v0, const Batch2DVertex& v1,
+               const Batch2DVertex& v2, const Batch2DVertex& v3) {
+    push_quad_tex(v0, v1, v2, v3, 0, false);
 }
 
 void push_sdf_box(float x, float y, float w, float h,
@@ -729,6 +838,8 @@ void init_2d_pipeline() {
     shd_desc.uniform_blocks[0].msl_buffer_n                  = 0;
     shd_desc.uniform_blocks[0].glsl_uniforms[0].type         = SG_UNIFORMTYPE_FLOAT4;
     shd_desc.uniform_blocks[0].glsl_uniforms[0].glsl_name    = "u_screen";
+    shd_desc.uniform_blocks[0].glsl_uniforms[1].type         = SG_UNIFORMTYPE_FLOAT4;
+    shd_desc.uniform_blocks[0].glsl_uniforms[1].glsl_name    = "u_cam";
 
     shd_desc.views[0].texture.stage                          = SG_SHADERSTAGE_FRAGMENT;
     shd_desc.views[0].texture.hlsl_register_t_n              = 0;
@@ -845,6 +956,8 @@ void sokol_frame_begin_step() {
     g_gfx.used_3d_in_frame = false;
     g_gfx.vertices.clear();
     g_gfx.indices.clear();
+    g_gfx.cmds.clear();
+    g_gfx.cam_2d_active    = false;
 }
 
 void sokol_frame_end_step() {
@@ -1455,6 +1568,17 @@ void f1ux_gfx_run_loop(int32_t width, int32_t height, const char* title,
     f1ux_gfx_run(&cfg);
 }
 
+static bool g_vsync_enabled = true;
+
+void f1ux_gfx_set_vsync(bool enabled) {
+    g_vsync_enabled = enabled;
+#if F1UX_USE_GLFW
+    if (g_glfw_win) {
+        glfwSwapInterval(enabled ? 1 : 0);
+    }
+#endif
+}
+
 void f1ux_gfx_quit(void) {
     if (g_gfx.initialized) {
 #if F1UX_USE_GLFW
@@ -1476,7 +1600,7 @@ static sapp_desc make_win_sapp_desc(const char* title, int32_t width, int32_t he
     desc.height        = (height > 0) ? height : 720;
     desc.sample_count  = 1;
     desc.high_dpi      = true;
-    desc.swap_interval = 1;
+    desc.swap_interval = g_vsync_enabled ? 1 : 0;
     desc.enable_clipboard = true;
     desc.clipboard_size   = 64 * 1024;
     desc.window_title  = title ? title : "F1ux Application";
@@ -1522,7 +1646,7 @@ void* f1ux_window_open(const char* title, int32_t width, int32_t height) {
         return nullptr;
     }
     glfwMakeContextCurrent(g_glfw_win);
-    glfwSwapInterval(1);
+    glfwSwapInterval(g_vsync_enabled ? 1 : 0);
     glfwSetKeyCallback(g_glfw_win, glfw_key_cb);
     glfwSetMouseButtonCallback(g_glfw_win, glfw_mouse_btn_cb);
     glfwSetCursorPosCallback(g_glfw_win, glfw_cursor_pos_cb);
@@ -1597,6 +1721,8 @@ void f1ux_begin_frame(F1uxColor clear_color) {
     g_gfx.used_3d_in_frame = false;
     g_gfx.vertices.clear();
     g_gfx.indices.clear();
+    g_gfx.cmds.clear();
+    g_gfx.cam_2d_active    = false;
     ensure_ui_style_init();
 }
 
@@ -1633,26 +1759,36 @@ void f1ux_end_frame(void) {
         draw_calls += 1;
     }
 
+    f1ux_gfx3d_render_pass();
+
     if (!g_gfx.indices.empty()) {
-        sg_bindings bind{};
-        bind.vertex_buffers[0] = g_gfx.vbuf_2d;
-        bind.index_buffer      = g_gfx.ibuf_2d;
-        bind.views[0]          = (g_font_active && g_font_active->valid) ? g_font_active->view : g_gfx.font_view;
-        bind.samplers[0]       = (g_font_active && g_font_active->valid) ? g_gfx.font_smp_linear : g_gfx.font_smp;
-
-        Batch2DUniforms uniforms{
-            static_cast<float>(f1ux_screen_width()),
-            static_cast<float>(f1ux_screen_height()),
-            0.0f,
-            0.0f
-        };
-        sg_range u_range{&uniforms, sizeof(uniforms)};
-
         sg_apply_pipeline(g_gfx.pip_2d);
-        sg_apply_bindings(&bind);
-        sg_apply_uniforms(0, &u_range);
-        sg_draw(0, static_cast<int>(g_gfx.indices.size()), 1);
-        draw_calls += 1;
+        const float sw = static_cast<float>(f1ux_screen_width());
+        const float sh = static_cast<float>(f1ux_screen_height());
+        for (const auto& cmd : g_gfx.cmds) {
+            if (cmd.index_count == 0) continue;
+            sg_bindings bind{};
+            bind.vertex_buffers[0] = g_gfx.vbuf_2d;
+            bind.index_buffer      = g_gfx.ibuf_2d;
+            bind.views[0].id       = cmd.view_id;
+            bind.samplers[0]       = cmd.linear_smp ? g_gfx.font_smp_linear : g_gfx.font_smp;
+
+            Batch2DUniforms uniforms{
+                sw,
+                sh,
+                cmd.use_cam ? cmd.cam.zoom : 0.0f,
+                cmd.use_cam ? cmd.cam.rotation : 0.0f,
+                cmd.use_cam ? cmd.cam.target.x : 0.0f,
+                cmd.use_cam ? cmd.cam.target.y : 0.0f,
+                cmd.use_cam ? cmd.cam.offset.x : 0.0f,
+                cmd.use_cam ? cmd.cam.offset.y : 0.0f
+            };
+            sg_range u_range{&uniforms, sizeof(uniforms)};
+            sg_apply_bindings(&bind);
+            sg_apply_uniforms(0, &u_range);
+            sg_draw(static_cast<int>(cmd.index_offset), static_cast<int>(cmd.index_count), 1);
+            draw_calls += 1;
+        }
     }
 
     sg_end_pass();
@@ -1851,6 +1987,124 @@ void f1ux_draw_line(float x1, float y1, float x2, float y2, float thickness, F1u
     );
 }
 
+void f1ux_gfx_load_texture_out(const char* path, F1uxTexture2D* out) {
+    if (!out) return;
+    out->id = 0;
+    out->view_id = 0;
+    out->width = 0;
+    out->height = 0;
+    if (!g_gfx.initialized || !path || !*path) {
+        return;
+    }
+    int w = 0, h = 0;
+    unsigned char* pixels = f1ux_stbi_load_rgba(path, &w, &h);
+    if (!pixels || w <= 0 || h <= 0) {
+        if (pixels) f1ux_stbi_image_free(pixels);
+        f1ux_set_last_error("gfx.load_texture: failed to load image");
+        return;
+    }
+    sg_image_desc idesc{};
+    idesc.width        = w;
+    idesc.height       = h;
+    idesc.pixel_format = SG_PIXELFORMAT_RGBA8;
+    idesc.data.ptr     = pixels;
+    idesc.data.size    = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    sg_image img = sg_make_image(&idesc);
+    f1ux_stbi_image_free(pixels);
+    if (img.id == 0) return;
+
+    sg_view_desc vdesc{};
+    vdesc.texture.image = img;
+    sg_view view = sg_make_view(&vdesc);
+    if (view.id == 0) {
+        sg_destroy_image(img);
+        return;
+    }
+    out->id      = img.id;
+    out->view_id = view.id;
+    out->width   = w;
+    out->height  = h;
+}
+
+void f1ux_gfx_texture_destroy(F1uxTexture2D* tex) {
+    if (!tex) return;
+    if (g_gfx.initialized) {
+        if (tex->view_id != 0) sg_destroy_view(sg_view{tex->view_id});
+        if (tex->id != 0)      sg_destroy_image(sg_image{tex->id});
+    }
+    tex->id      = 0;
+    tex->view_id = 0;
+    tex->width   = 0;
+    tex->height  = 0;
+}
+
+void f1ux_gfx_begin_2d(const F1uxCamera2D* cam) {
+    if (!cam) return;
+    g_gfx.cam_2d        = *cam;
+    g_gfx.cam_2d_active = true;
+}
+
+void f1ux_gfx_end_2d(void) {
+    g_gfx.cam_2d_active = false;
+}
+
+void f1ux_draw_sprite(const F1uxTexture2D* tex,
+                      float src_x, float src_y, float src_w, float src_h,
+                      float dst_x, float dst_y, float dst_w, float dst_h,
+                      float rot, F1uxColor tint) {
+    if (!tex || tex->view_id == 0 || tex->width <= 0 || tex->height <= 0) {
+        return;
+    }
+    const float tw = static_cast<float>(tex->width);
+    const float th = static_cast<float>(tex->height);
+    const float sw = (src_w > 0.0f) ? src_w : tw;
+    const float sh = (src_h > 0.0f) ? src_h : th;
+    const float u0 = src_x / tw;
+    const float v0 = src_y / th;
+    const float u1 = (src_x + sw) / tw;
+    const float v1 = (src_y + sh) / th;
+
+    const float cx = dst_x + dst_w * 0.5f;
+    const float cy = dst_y + dst_h * 0.5f;
+    const float hw = dst_w * 0.5f;
+    const float hh = dst_h * 0.5f;
+    const float c  = (rot != 0.0f) ? std::cos(rot) : 1.0f;
+    const float s  = (rot != 0.0f) ? std::sin(rot) : 0.0f;
+
+    auto vx = [&](float lx, float ly, float u, float v) -> Batch2DVertex {
+        const float px = cx + lx * c - ly * s;
+        const float py = cy + lx * s + ly * c;
+        return {px, py, 4.0f, 0.0f, u, v, 0.0f, 0.0f, 0.0f, 0.0f, tint.r, tint.g, tint.b, tint.a};
+    };
+
+    push_quad_tex(
+        vx(-hw, -hh, u0, v0),
+        vx(+hw, -hh, u1, v0),
+        vx(+hw, +hh, u1, v1),
+        vx(-hw, +hh, u0, v1),
+        tex->view_id, true
+    );
+}
+
+void f1ux_draw_texture(const F1uxTexture2D* tex, float x, float y, float w, float h, F1uxColor tint) {
+    if (!tex) return;
+    f1ux_draw_sprite(tex, 0.0f, 0.0f,
+                     static_cast<float>(tex->width), static_cast<float>(tex->height),
+                     x, y, w, h, 0.0f, tint);
+}
+
+} // extern "C"
+
+uint32_t f1ux_internal_default_2d_view_id(bool* out_linear) {
+    if (g_font_active && g_font_active->valid) {
+        if (out_linear) *out_linear = true;
+        return g_font_active->view.id;
+    }
+    if (out_linear) *out_linear = false;
+    return g_gfx.font_view.id;
+}
+
+extern "C" {
 void f1ux_draw_text_n(const char* text, int64_t len, float x, float y,
                       float font_size, F1uxColor color) {
     if (!text || len <= 0) {
@@ -2492,6 +2746,72 @@ float f1ux_mouse_wheel(void) {
     return g_gfx.mouse_wheel;
 }
 
+bool f1ux_gamepad_connected(int32_t pad_id) {
+#if F1UX_USE_GLFW
+    return pad_id >= 0 && glfwJoystickPresent(pad_id) == GLFW_TRUE;
+#elif defined(_WIN32)
+    if (pad_id < 0 || pad_id >= 4) return false;
+    XINPUT_STATE st{};
+    return f1ux_xinput_get_state(static_cast<DWORD>(pad_id), &st) == ERROR_SUCCESS;
+#else
+    (void)pad_id;
+    return false;
+#endif
+}
+
+bool f1ux_gamepad_button(int32_t pad_id, int32_t btn) {
+#if F1UX_USE_GLFW
+    if (pad_id < 0 || btn < 0 || btn > GLFW_GAMEPAD_BUTTON_LAST) return false;
+    GLFWgamepadstate gs{};
+    if (glfwGetGamepadState(pad_id, &gs)) {
+        return gs.buttons[btn] == GLFW_PRESS;
+    }
+    return false;
+#elif defined(_WIN32)
+    if (pad_id < 0 || pad_id >= 4 || btn < 0) return false;
+    XINPUT_STATE st{};
+    if (f1ux_xinput_get_state(static_cast<DWORD>(pad_id), &st) != ERROR_SUCCESS) return false;
+    const WORD mask = (btn < 16) ? static_cast<WORD>(1u << btn) : static_cast<WORD>(btn);
+    return (st.Gamepad.wButtons & mask) != 0;
+#else
+    (void)pad_id;
+    (void)btn;
+    return false;
+#endif
+}
+
+float f1ux_gamepad_axis(int32_t pad_id, int32_t axis) {
+#if F1UX_USE_GLFW
+    if (pad_id < 0 || axis < 0 || axis > GLFW_GAMEPAD_AXIS_LAST) return 0.0f;
+    GLFWgamepadstate gs{};
+    if (glfwGetGamepadState(pad_id, &gs)) {
+        return gs.axes[axis];
+    }
+    return 0.0f;
+#elif defined(_WIN32)
+    if (pad_id < 0 || pad_id >= 4) return 0.0f;
+    XINPUT_STATE st{};
+    if (f1ux_xinput_get_state(static_cast<DWORD>(pad_id), &st) != ERROR_SUCCESS) return 0.0f;
+    auto norm_s16 = [](SHORT v) -> float {
+        const float f = static_cast<float>(v) / 32767.0f;
+        return (f < -1.0f) ? -1.0f : ((f > 1.0f) ? 1.0f : f);
+    };
+    switch (axis) {
+        case 0: return norm_s16(st.Gamepad.sThumbLX);
+        case 1: return norm_s16(st.Gamepad.sThumbLY);
+        case 2: return norm_s16(st.Gamepad.sThumbRX);
+        case 3: return norm_s16(st.Gamepad.sThumbRY);
+        case 4: return static_cast<float>(st.Gamepad.bLeftTrigger) / 255.0f;
+        case 5: return static_cast<float>(st.Gamepad.bRightTrigger) / 255.0f;
+        default: return 0.0f;
+    }
+#else
+    (void)pad_id;
+    (void)axis;
+    return 0.0f;
+#endif
+}
+
 void f1ux_set_cursor_locked(bool locked) {
 #if F1UX_USE_GLFW
     g_cursor_locked = locked;
@@ -2512,6 +2832,8 @@ bool f1ux_is_cursor_locked(void) {
 }
 
 } // extern "C"
+
+uint32_t f1ux_internal_default_2d_view_id(bool* out_linear);
 
 namespace {
 

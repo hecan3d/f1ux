@@ -1,0 +1,12 @@
+struct EngineAPI:
+    log: fn(msg: str)
+    add: fn(a: i32, b: i32) -> i32
+
+@export
+fn mod_add(a: i32, b: i32) -> i32:
+    return a + b
+
+@export
+fn mod_run(api: *EngineAPI) -> i32:
+    api.log("Shared mod running!")
+    return api.add(20, 22)

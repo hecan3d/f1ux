@@ -1,4 +1,4 @@
-# F1ux Language Reference for AI / LLMs (v1.3)
+# F1ux Language Reference for AI / LLMs (v1.4.1)
 
 F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python-like 4-space indentation, zero GC, linear arenas, AVX2 tensors, and built-in graphics.
 
@@ -88,6 +88,8 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 ### `import math`
 - Scalars: `math.abs(x)`, `math.min(a, b)`, `math.max(a, b)`, `math.clamp(x, lo, hi)`, `math.sqrt(x)`, `math.sin(x)`, `math.cos(x)`, `math.tan(x)`, `math.floor(x)`, `math.ceil(x)`
 - Vectors (`vec2`/`vec3`/`vec4`): `math.dot(a, b) -> f32`, `math.cross(a, b) -> vec3`, `math.length(v) -> f32`, `math.length_sq(v) -> f32`, `math.normalize(v)`
+- Collisions & Raycast: `math.AABB(min: vec3, max: vec3)`, `math.Sphere(center: vec3, radius: f32)`, `math.Ray(origin: vec3, dir: vec3)`, `math.RayHit(hit: bool, distance: f32, point: vec3, normal: vec3)`, `math.check_aabb(a, b) -> bool`, `math.check_sphere(a, b) -> bool`, `math.check_aabb_sphere(box, s) -> bool`, `math.raycast_aabb(ray, box) -> RayHit`, `math.raycast_sphere(ray, s) -> RayHit`
+- PRNG: `math.seed(s: i64)`, `math.rand_i32(min: i32, max: i32) -> i32`, `math.rand_f32() -> f32`, `math.rand_range(min: f32, max: f32) -> f32`
 
 ### `import ml`
 - `ml.zeros([d0])` / `ml.zeros([d0, d1])` / `ml.randn([d0, d1])`
@@ -107,7 +109,10 @@ F1ux is a statically typed, compiled x86-64 systems/AI/game language with Python
 - `win.draw_rect(x, y, w, h, color, radius=0.0)`, `win.draw_circle(x, y, radius, color)`, `win.draw_line(x1, y1, x2, y2, thickness=1.0, color=White)`, `win.text(str, x, y, size=18.0, color=gfx.Color.White)`
 - `win.delta_time() -> f32`, `win.fps() -> i32`, `win.width() -> i32`, `win.height() -> i32`
 - `gfx.rgb(r, g, b)`, `gfx.rgba(r, g, b, a)`, `gfx.color(r, g, b, a)`, `gfx.Color.Black/White/Orange/Cyan/...`
-- `input.key_down(Key.W) -> bool`, `input.key_pressed(Key.Space) -> bool`, `input.mouse_down(btn) -> bool`, `input.mouse_pressed(btn) -> bool`, `input.mouse_pos() -> vec2`, `input.mouse_delta() -> vec2`, `input.mouse_wheel() -> f32`
+- `input.key_down(Key.W) -> bool`, `input.key_pressed(Key.Space) -> bool`, `input.mouse_down(btn) -> bool`, `input.mouse_pressed(btn) -> bool`, `input.mouse_pos() -> vec2`, `input.mouse_delta() -> vec2`, `input.mouse_wheel() -> f32`, `input.gamepad_connected(pad_id: i32 = 0) -> bool`, `input.gamepad_button(pad_id: i32, btn: i32) -> bool`, `input.gamepad_axis(pad_id: i32, axis: i32) -> f32`
+- **2D Sprites & Camera2D:**
+  - `gfx.load_texture(path: str) -> Texture2D` (`tex.destroy()`), `win.draw_texture(tex, x, y, w, h, tint=White)`, `win.draw_sprite(tex, src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h, rot=0.0, tint=White)`
+  - `gfx.Camera2D(target: vec2, offset: vec2, zoom: f32 = 1.0, rotation: f32 = 0.0)`, `gfx.begin_2d(cam)`, `gfx.end_2d()`
 - **2-Pass UI Layout Engine (immediate-mode):**
   - `gfx.begin_col(padding, gap, w, h, bg)` / `gfx.end_col()`, `gfx.begin_row(padding, gap, w, h, bg)` / `gfx.end_row()`
   - `gfx.label(text, size, color)`, `gfx.button(id: str, text: str) -> bool`
@@ -128,10 +133,23 @@ Compiles at parse time to native `gfx_*` calls with zero runtime overhead. Uses 
   - `progressbar(value: progress, height: 8)`
 - **Control flow:** `if (cond) { ... } else { ... }`, `for i in 0..3 { ... }` (auto-pushes/pops loop ID via `gfx_push_id`/`gfx_pop_id`). Unknown attributes or invalid `bind:` pointer types fail with `Error[E004]`.
 
+### `import gfx3d`
+- **Structs:** `gfx3d.Camera(pos: vec3, target: vec3, up: vec3 = vec3(0,1,0), fov: f32 = 60.0, near: f32 = 0.1, far: f32 = 1000.0)`, `Mesh` (`.destroy()`), `SkinnedMesh` (`.update(anim_index: i32, time: f32)`, `.destroy()`), `Texture` (`.destroy()`), `Shader` (`.set_i32/f32/vec2/vec3/vec4/mat4/texture(...)`, `.destroy()`)
+- **Frame & State:** `gfx3d.begin(win, cam)`, `gfx3d.end()`, `gfx3d.wireframe(enabled: bool)`, `gfx3d.screen_to_ray(win, cam, screen_pos: vec2) -> Ray`
+- **Lighting & Shaders:** `gfx3d.ambient(color, intensity=0.2)`, `gfx3d.light_dir(dir, color, intensity=1.0)`, `gfx3d.light_point(pos, color, radius=10.0, intensity=1.0)`, `gfx3d.shader_load(vs_path, fs_path) -> Shader`, `gfx3d.shader_from_source(vs_src, fs_src) -> Shader`, `gfx3d.use_shader(sh)`, `gfx3d.use_shader_default()`
+- **Geometry & Textures:** `gfx3d.mesh_create(verts: slice[vec3], normals: slice[vec3], uvs: slice[vec2], indices: slice[u32]) -> Mesh`, `gfx3d.mesh_cube(size=1.0) -> Mesh`, `gfx3d.mesh_sphere(radius=1.0, rings=24) -> Mesh`, `gfx3d.mesh_plane(width=10.0, depth=10.0) -> Mesh`, `gfx3d.load_obj(path, ar: ptr[Arena]) -> Mesh`, `gfx3d.load_fbx(path, ar: ptr[Arena]) -> Mesh`, `gfx3d.load_skinned_fbx(path, ar: ptr[Arena]) -> SkinnedMesh`, `gfx3d.load_texture(path) -> Texture`
+- **Draw:** `gfx3d.draw_mesh(m, pos=, rot=, scale=, color=)`, `gfx3d.draw_skinned_mesh(sm, pos=, rot=, scale=, color=)`, `gfx3d.draw_mesh_tex(m, tex, pos=, rot=, scale=, tint=)`, `gfx3d.draw_mesh_mat(m, transform: mat4, color=)`, `gfx3d.draw_line_3d(p1, p2, color=)`, `gfx3d.draw_grid(slices=10, spacing=1.0)`
+
+### `import audio`
+- `audio.init() -> bool`, `audio.shutdown()`, `audio.set_master_volume(vol: f32)`
+- `audio.load_sound(path: str) -> Sound` (`.play()`, `.stop()`, `.set_volume(vol: f32)`, `.set_pitch(p: f32)`, `.destroy()`)
+- `audio.load_music(path: str) -> Music` (`.play()`, `.pause()`, `.stop()`, `.set_loop(loop: bool)`, `.set_volume(vol: f32)`, `.is_playing() -> bool`, `.destroy()`)
+
 ### `import strings`
 - `strings.contains(s: str, sub: str) -> bool`, `strings.starts_with(s: str, prefix: str) -> bool`
 - `strings.trim(s: str) -> str`, `strings.split(s: str, delim: str, arena: ptr[Arena]) -> slice[str]`
 - `strings.parse_i64(s: str) -> i64`, `strings.parse_f32(s: str) -> f32`
+- `strings.from_i64(val: i64, ar: ptr[Arena]) -> str`, `strings.from_f32(val: f32, precision: i32, ar: ptr[Arena]) -> str`, `strings.concat(a: str, b: str, ar: ptr[Arena]) -> str`
 
 ### `import thread`, `import net`, `import archive`, `import json`, `import os`
 - `json.parse(text: str, arena: ptr[Arena]) -> ptr[void]`, `json.is_valid(val) -> bool`, `json.has(obj, key: str) -> bool`, `json.get(obj, key: str) -> ptr[void]`, `json.get_str/get_i64/get_f64/get_bool(obj, key: str)`, `json.len(arr) -> i64`, `json.elem(arr, idx: i64) -> ptr[void]`, `json.as_str/as_i64/as_f64/as_bool(val)`, `json.last_error() -> str`

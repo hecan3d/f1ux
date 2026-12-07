@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(F1ux VERSION 1.2.0 LANGUAGES C CXX)
+project(F1ux VERSION 1.4.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,6 +54,10 @@ if(F1UX_BUILD_RUNTIME)
         runtime/src/rt_mem.cpp
         runtime/src/rt_ml.cpp
         runtime/src/rt_gfx.cpp
+        runtime/src/rt_gfx3d.cpp
+        runtime/src/rt_audio.cpp
+        runtime/src/rt_math.cpp
+        runtime/src/third_party/ufbx.c
         runtime/src/rt_io.cpp
         runtime/src/rt_thread.cpp
         runtime/src/rt_net.cpp
@@ -141,6 +145,8 @@ if(F1UX_BUILD_RUNTIME)
             "-framework IOKit"
             "-framework CoreVideo"
             "-framework OpenGL"
+            "-framework CoreAudio"
+            "-framework AudioToolbox"
         )
     elseif(UNIX)
         target_compile_definitions(f1ux_runtime PRIVATE
